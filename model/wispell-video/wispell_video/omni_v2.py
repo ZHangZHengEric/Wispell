@@ -22,6 +22,10 @@ class Config:
     audio: int = 256
     # Codec units per unit of the normalized diffusion state.
     scale: float = 0.25
+    audio_slots: bool = False
+    paired_audio: bool = False
+    normalized_reconstruction: bool = False
+    native_codec: bool = False
 
 
 class Norm(nn.Module):
@@ -194,6 +198,52 @@ class Sound(nn.Module):
         self.read = nn.Linear(d, 64)
         self.norm = Norm(d)
 
+        self.join = self.local = None
+        if c.paired_audio:
+            if c.audio_slots or c.width < 2048 or d < 64:
+                raise ValueError("Paired dense audio requires ungrouped width >= 2048 and audio >= 64")
+            self._init_paired()
+        if c.audio_slots:
+            if c.width % 32 or c.width < 32 * 64:
+                raise ValueError("Need 32 audio slots of at least 64 channels")
+            dslot = c.width // 32
+            self.join = nn.Linear(64 + dslot, dslot, bias=False)
+            self.local = nn.Linear(dslot, 64, bias=False)
+            # Paired at initialization only. No fixed channel partition.
+            with torch.no_grad():
+                basis = nn.init.orthogonal_(torch.empty(dslot, dslot))
+                self.join.weight[:, :64].copy_(basis[:, :64])
+                self.join.weight[:, 64:].copy_(basis[:, 64:] @ basis[:, 64:].T)
+                self.local.weight.copy_(basis[:, :64].T)
+
+    @torch.no_grad()
+    def _init_paired(self):
+        # Dense isometry across ALL samples in the block. Only the initial
+        # weights are paired: no tying, slicing or grouped projection at runtime.
+        u = nn.init.orthogonal_(torch.empty_like(self.embed.weight))
+        r = nn.init.orthogonal_(self.compress.weight.new_empty(self.compress.out_features, 2048))
+        self.embed.weight.copy_(u)
+        self.read.weight.copy_(u.T)
+        self.compress.weight.copy_((r.view(-1, 32, 64) @ u.T).flatten(1))
+        self.out.weight.copy_(self.compress.weight.T)
+        self.pos.zero_()
+        for layer in (self.embed, self.read, self.compress, self.out):
+            layer.bias.zero_()
+        for layer in self.encoder:
+            for projection in (layer.linear2, layer.self_attn.out_proj):
+                projection.weight.zero_()
+                projection.bias.zero_()
+        self.self_attn.out.weight.zero_()
+        self.cross.out.weight.zero_()
+        self.ff.down.weight.zero_()
+
+    def pack(self, code, z):
+        if self.join is None:
+            return code
+        slots = code.unflatten(-1, (32, -1))
+        context = F.layer_norm(slots, (slots.size(-1),))
+        return self.join(torch.cat((z, context), -1)).flatten(1)
+
     def condition(self, z):
         return self.compress(self.encoder(self.embed(z) + self.pos).flatten(1))
 
@@ -214,7 +264,10 @@ class Sound(nn.Module):
                 x = x + self.cross(self.norm(x), key, mask=keep[:, None, None, :])
         elif history is not None and len(history):
             x = x + self.cross(self.norm(x), self.memory(history).flatten(0, 1)[None])
-        return self.read(x + self.ff(self.norm(x)))
+        output = self.read(x + self.ff(self.norm(x)))
+        if self.local is not None:
+            output = output + self.local(code.unflatten(-1, (32, -1)))
+        return output
 
 
 class Block(nn.Module):
@@ -319,14 +372,21 @@ class OmniV2(nn.Module):
     def __init__(self, c=Config(), lm=None):
         super().__init__()
         self.config = c
+        if c.native_codec and not c.normalized_reconstruction:
+            raise ValueError("native_codec requires normalized_reconstruction")
+        # Fixed throughout a step and at inference. No per-example side channel.
+        if c.normalized_reconstruction:
+            self.register_buffer("latent_power", torch.tensor([c.scale ** 2, 1.0]))
         self.visual = VisualCodec()
         self.audio = AudioCodec()
         self.reader = Compressor(c)
         self.sound = Sound(c)
-        self.fuse = nn.Linear(c.width * 2, c.width)
+        self.fuse = nn.Linear(c.width * 2, c.width, bias=not c.paired_audio)
+        if c.paired_audio:
+            nn.init.eye_(self.fuse.weight[:, c.width:])
         self.visual_norm = Norm(c.width)
-        self.audio_norm = Norm(c.width)
-        self.refine = nn.Sequential(Norm(c.width), FF(c.width, c.width))
+        self.audio_norm = nn.Identity() if c.paired_audio else Norm(c.width)
+        self.refine = None if c.paired_audio else nn.Sequential(Norm(c.width), FF(c.width, c.width))
         self.dit = VelocityDiT(c)
         if lm is not None and lm.config.hidden_size != c.width:
             raise ValueError("Micro width must match the media token width")
@@ -360,29 +420,58 @@ class OmniV2(nn.Module):
     def text_logits(self, hidden):
         return self.lm.get_output_embeddings()(hidden)
 
-    def encode(self, pixels=None, wave=None, valid=None):
+    def visual_grid(self, pixels):
+        return self._visual_grid(self.visual.encode(pixels))
+
+    def _visual_grid(self, raw):
+        scale = self.latent_power[0].sqrt() if self.config.normalized_reconstruction else self.config.scale
+        return raw.float() / scale
+
+    def audio_grid(self, wave):
+        return self._audio_grid(self.audio.encode(wave))
+
+    def _audio_grid(self, z):
+        if self.config.normalized_reconstruction:
+            z = z.float() / self.latent_power[1].sqrt()
+        return z
+
+    @torch.no_grad()
+    def update_power(self, stats):
+        """Global normalized sums of squares and element counts, excluding history."""
+        if not self.training or not self.config.normalized_reconstruction:
+            return
+        energy, count = stats.unbind(1)
+        # Recover raw power from grids normalized with the previous step's EMA.
+        observed = self.latent_power * (energy / count.clamp_min(1))
+        updated = self.latent_power.lerp(observed, 0.02).clamp_min(1e-8)
+        self.latent_power.copy_(torch.where((count > 0) & (energy > 0), updated, self.latent_power))
+
+    def encode(self, pixels=None, wave=None, valid=None, *, return_native=False):
         if pixels is None and wave is None:
             raise ValueError("Missing media")
-        z = a = code = None
+        z = a = code = raw_visual = raw_audio = None
         if pixels is not None:
             if pixels.ndim != 5 or pixels.size(1) not in (1, 4):
                 raise ValueError("Expected 1 or 4 frames")
-            z = self.visual.encode(pixels).float() / self.config.scale
+            raw_visual = self.visual.encode(pixels)
+            z = self._visual_grid(raw_visual)
             code = self.reader(z)
         if wave is not None:
             if valid is not None:
                 wave = wave.masked_fill(~valid, 0.0)
-            a = self.audio.encode(wave)
+            raw_audio = self.audio.encode(wave)
+            a = self._audio_grid(raw_audio)
             ac = self.sound.condition(a)
             if code is None:
-                code = ac
+                code = self.sound.pack(ac, a)
             else:
                 if len(ac) != len(code):
                     raise ValueError("Unaligned audiovisual blocks")
                 both = self.fuse(
                     torch.cat((self.visual_norm(code), self.audio_norm(ac)), -1)
                 )
-                both = both + self.refine(both)
+                if self.refine is not None:
+                    both = self.sound.pack(both + self.refine(both), a)
                 code = (
                     both
                     if valid is None
@@ -390,9 +479,20 @@ class OmniV2(nn.Module):
                         valid.reshape(len(code), -1).any(-1, keepdim=True), both, code
                     )
                 )
+        if return_native:
+            return code, z, a, raw_visual, raw_audio
         return code, z, a
 
+    def decode_audio(self, z):
+        if self.config.native_codec:
+            z = z.float() * self.latent_power[1].sqrt()
+        return self.audio.decode(z)
+
     def decode(self, z, size):
+        if self.config.native_codec:
+            return self.visual.decode(z.float() * self.latent_power[0].sqrt(), size)
+        if self.config.normalized_reconstruction:
+            return self.visual.decode(z, size)
         return self.visual.decode(z * self.config.scale, size)
 
     @staticmethod
@@ -429,7 +529,9 @@ class OmniV2(nn.Module):
                 state = noise + u * initial
             velocity = self.dit(state, t, prepared)
             endpoint = state + (1 - u) * velocity
-            # Velocity error from the actual state, downweighted near t=1.
+            if self.config.normalized_reconstruction:
+                return F.mse_loss(endpoint.float(), goal.float()), endpoint
+            # Legacy velocity objective for existing checkpoints.
             error = (endpoint - goal) / (1 - u).clamp_min(1 / 16)
             return error.square().mean(), endpoint
         state = torch.lerp(noise, goal, u)

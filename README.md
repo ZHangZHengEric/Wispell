@@ -20,7 +20,7 @@ Wispell 研究如何让文字、图像、视频和声音共享时间主干，按
 
 图片、视频、音乐和带同期声的视频共享时间主干。24 fps 视频每 4 帧与对应声音占一个位置，每秒处理 6 个位置。视觉头和音频头分别还原画面和声音。
 
-当前重点是全模态重建。重建时模型能读取当前块，实时生成还需要单独评估仅凭历史续写的质量与延迟。
+当前重点是 [Omni V2 全模态重建](docs/experiments/wispell-video/omni-v2.md)。重建时模型读取当前块，暂不加载时间主干。实时生成还需要单独评估仅凭历史续写的质量与延迟。
 
 [模型设计](docs/wispell-video.md) · [重建实验](docs/experiments/wispell-video/README.md) · [实现](model/wispell-video/)
 

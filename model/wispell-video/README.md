@@ -1,6 +1,6 @@
 # Wispell Video
 
-当前视觉模型采用 2048 维条件和连续速度头，每块保留一份初始噪声，最终网格直接解码。正式结构与实验口径见[模型设计](../../docs/wispell-video.md)和[实验记录](../../docs/experiments/wispell-video/README.md)。
+当前 [Wispell Omni V2 全量重建](../../docs/experiments/wispell-video/omni-v2.md) 使用 4096 维条件。视觉与音频 Codec 在原生潜空间直解，生成头在归一化空间工作，解码前恢复尺度。[模型设计](../../docs/wispell-video.md) · [实验记录](../../docs/experiments/wispell-video/README.md)
 
 ## 早期基底头原型
 

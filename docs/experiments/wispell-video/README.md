@@ -1,6 +1,8 @@
 # Wispell Video 实验记录
 
-**换机先看 [2026-12-16 实验交接](reconstruction-handoff.md)** · [训练与检查点清单](reconstruction-runs.tsv) · [完整留出集成绩表](reconstruction-scores.tsv)
+**[当前 Omni V2 基线、启动命令与实验对照](omni-v2.md)**
+
+**历史记录 [2026-12-16 实验交接](reconstruction-handoff.md)** · [训练与检查点清单](reconstruction-runs.tsv) · [完整留出集成绩表](reconstruction-scores.tsv)
 
 [无时间主干的全模态重建与视觉、声音头消融](direct-reconstruction.md) · [配对验证指标](direct-reconstruction.tsv) · [跨模态梯度](head-gradients.tsv) · [空间和运动系数预算](coefficient-budget.tsv)
 

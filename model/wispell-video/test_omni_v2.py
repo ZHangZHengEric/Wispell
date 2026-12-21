@@ -70,6 +70,49 @@ class Check(unittest.TestCase):
         self.assertGreater(g[0].norm(), 0)
         self.assertEqual(g[1:].count_nonzero(), 0)
 
+    def test_audio_slots(self):
+        from dataclasses import replace
+        m = OmniV2(replace(self.net.config, width=4096, audio_slots=True))
+        w = torch.randn(2, 4000)
+        c, _, z = m.encode(wave=w)
+        self.assertEqual(c.shape, (2, 4096))
+        local = m.sound.local(c.view(2, 32, 128))
+        torch.testing.assert_close(local, z, atol=1e-5, rtol=1e-5)
+        v = torch.rand(2, 4, 3, 32, 32)
+        mask = torch.ones_like(w, dtype=torch.bool)
+        mask[1] = False
+        c, _, z = m.encode(v, w, mask)
+        torch.testing.assert_close(c[1], m.encode(v)[0][1])
+        torch.testing.assert_close(m.sound.local(c[:1].view(1, 32, 128)), z[:1],
+                                   atol=1e-5, rtol=1e-5)
+        m.sound(c, z)[0].square().mean().backward()
+        for p in (m.sound.join.weight, m.sound.local.weight, m.fuse.weight):
+            self.assertGreater(p.grad.norm().item(), 0)
+
+    def test_paired_dense_audio(self):
+        from dataclasses import replace
+        m = OmniV2(replace(self.net.config, width=4096, audio=64, paired_audio=True))
+        w = torch.randn(2, 4000)
+        c, _, z = m.encode(wave=w)
+        self.assertIsNone(m.sound.join)
+        self.assertIsNone(m.sound.local)
+        self.assertNotEqual(m.sound.out.weight.data_ptr(), m.sound.compress.weight.data_ptr())
+        torch.testing.assert_close(m.sound(c, z), z, atol=1e-5, rtol=1e-5)
+        probe = torch.zeros_like(z)
+        probe[0, 6, 0] = 1
+        self.assertEqual(m.sound.condition(probe)[0].count_nonzero().item(), 4096)
+        v = torch.rand(2, 4, 3, 32, 32)
+        mask = torch.ones_like(w, dtype=torch.bool)
+        mask[1] = False
+        mixed, _, az = m.encode(v, w, mask)
+        visual = m.encode(v)[0]
+        torch.testing.assert_close(mixed[1], visual[1])
+        expected = m.fuse(torch.cat([m.visual_norm(visual), m.sound.condition(az)], -1))
+        torch.testing.assert_close(mixed[0], expected[0])
+        m.sound(mixed, az)[0].square().mean().backward()
+        for p in (m.sound.compress.weight, m.sound.out.weight, m.fuse.weight):
+            self.assertGreater(p.grad.norm().item(), 0)
+
     def test_routes(self):
         m = self.net
         v = torch.rand(2, 4, 3, 31, 48)

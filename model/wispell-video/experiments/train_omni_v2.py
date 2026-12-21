@@ -14,7 +14,8 @@ import torch.distributed as dist
 from torch.nn import functional as F
 
 import train_mixed_reconstruction as data
-from wispell_video.omni_v2 import OmniV2
+from omni_metric_keys import metric_key
+from wispell_video.omni_v2 import Config, OmniV2
 
 
 KINDS = ("image", "silent", "av", "music")
@@ -25,12 +26,20 @@ class Scores:
     def __init__(self, device):
         # MSE sum, count and reference energy. No averaging of logarithms.
         self.values = torch.zeros(4, 4, 3, device=device, dtype=torch.float64)
+        self.audio_stats = {}
 
     @torch.no_grad()
-    def add(self, kind, pred, target, direct=False, valid=None):
+    def add(self, kind, pred, target, direct=False, valid=None, source=None):
         audio = valid is not None
         if audio:
             pred, target = pred[valid], target[valid]
+            # Join spans of the same source within this sequence. Keep only
+            # sufficient statistics, not the waveforms or their autograd graphs.
+            x, y = target.double(), pred.double()
+            stats = torch.stack((x.new_tensor(x.numel()), x.sum(), y.sum(),
+                                 x.square().sum(), y.square().sum(), (x * y).sum()))
+            key = (KINDS.index(kind), int(direct), source)
+            self.audio_stats[key] = self.audio_stats.get(key, 0) + stats
         else:
             pred = pred.clamp(0, 1)
         idx = int(audio) * 2 + int(direct)
@@ -47,30 +56,112 @@ class Scores:
                 ("dit_psnr", "codec_psnr", "snr", "codec_snr"), rows
             ):
                 if n:
-                    out[f"{prefix}/{kind}/{label}"] = 10 * math.log10(
+                    out[metric_key(f"{prefix}/{kind}/{label}")] = 10 * math.log10(
                         max(signal, 1e-15) / max(err, 1e-15)
                     )
+        out.update(self.audio_metrics(prefix, sync))
+        return out
+
+    @torch.no_grad()
+    def audio_metrics(self, prefix, sync):
+        # RMS is sample weighted. SI-SNR is the mean of zero-mean, per-source
+        # dB scores. A constant signal has no defined projection direction.
+        totals = self.values.new_zeros(len(KINDS), 2, 5)
+        for (kind, direct, _), stats in self.audio_stats.items():
+            n, sx, sy, xx, yy, xy = stats.unbind()
+            count = n.clamp_min(1)
+            ref = (xx - sx.square() / count).clamp_min(0)
+            est = (yy - sy.square() / count).clamp_min(0)
+            cross = xy - sx * sy / count
+            usable = (ref > 1e-12) & (est > 1e-12)
+            proj = cross.square() / ref.clamp_min(1e-12)
+            residual = (est - proj).clamp_min(0)
+            floor = est.clamp_min(1e-12) * 1e-12
+            db = 10 * torch.log10((proj + floor) / (residual + floor))
+            totals[kind, direct] += torch.stack((n, xx, yy, db * usable, usable.double()))
+        if sync:
+            totals = data.reduce_sum(totals)
+        out = {}
+        for kind, paths in zip(KINDS, totals.tolist()):
+            for direct, (n, xx, yy, db, count) in enumerate(paths):
+                if not n:
+                    continue
+                path = "codec_audio" if direct else "audio"
+                key = metric_key(f"{prefix}/{kind}/{path}")
+                if xx > 0:
+                    out[key + "_rms_ratio"] = math.sqrt(yy / xx)
+                if count:
+                    out[key + "_si_snr"] = db / count
         return out
 
 
-def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
+def gradient_groups(net):
+    visual = tuple(net.visual.parameters())
+    audio = tuple(net.audio.parameters())
+    ids = {id(p) for p in visual + audio}
+    main = tuple(p for p in net.parameters() if id(p) not in ids)
+    return main, visual, audio
+
+
+def clip_groups(net):
+    groups = {
+        "dit": tuple(net.dit.parameters()),
+        "compress": tuple(net.reader.parameters()),
+        "sound": tuple(net.sound.parameters()),
+        "visual_codec": tuple(net.visual.parameters()),
+        "audio_codec": tuple(net.audio.parameters()),
+    }
+    used = {id(p) for ps in groups.values() for p in ps}
+    # Remaining parameters are the joint projection, modality norms and refinement.
+    assert net.lm is None
+    groups["fusion"] = tuple(p for p in net.parameters() if id(p) not in used)
+    assert sum(map(len, groups.values())) == len(list(net.parameters()))
+    return groups
+
+
+def clip_modules(groups, logs, device):
+    norms = torch.stack([
+        torch.nn.utils.clip_grad_norm_(ps, 1.0, error_if_nonfinite=True).to(device)
+        for ps in groups.values()
+    ])
+    for key, val in zip(groups, norms.tolist()):
+        logs[f"train/{key}_grad_norm"] = val
+    return norms.norm()
+
+
+def backward_terms(terms, world, routes):
+    if routes is None:
+        (torch.stack(terms).sum() * world).backward()
+        return
+    main, visual, audio = routes
+    # Direct and main paths share encoder activations. Restrict leaf gradients,
+    # preserving the decoder Jacobians with respect to the generated grids.
+    for loss, params in zip(terms[3:], (visual, audio), strict=True):
+        if loss.requires_grad:
+            torch.autograd.backward(loss * world, inputs=params, retain_graph=True)
+    torch.autograd.backward(sum(terms[:3]) * world, inputs=main)
+
+
+def objective(net, lp, pack, idx, a, world, device, routes=None):
     items, counts, cpu = pack
     spans = data.stage_inputs(cpu, device)
     chosen, sc = data.direct_spans(
         items, data.shared_codec_positions(idx * a.length, a.length, a.seed)
     )
     counts = counts + [sum(sc[:3]), sc[4]]
-    if not evaluate and world > 1:
+    if world > 1:
         counts = data.reduce_sum(torch.tensor(counts, device=device)).tolist()
     nvis = max(sum(counts[:2]), 1)
     totals = torch.zeros(len(NAMES), device=device)
     zero_count = totals.new_zeros(())
     scores = Scores(device)
+    normalized = net.config.normalized_reconstruction
+    power = totals.new_zeros((2, 2))
+    grid_error = totals.new_zeros(())
     # Raw history is replayed through the live encoder. Do not keep stale
     # detached memory or retain every DiT backward graph across spans.
     history = {}
     seen = 0
-    gen = torch.Generator(device=device).manual_seed(a.seed + idx)
     for item, (x, refs, wav, valid), take in zip(items, spans, chosen, strict=True):
         kind, row, start, n, _, mask = item
         key = (id(row), start)
@@ -84,39 +175,36 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
             wav = valid = None
         terms = [totals.new_zeros(()) for _ in NAMES]
         with torch.autocast("cuda", torch.bfloat16):
-            code, z, az = net.encode(pixels, wav, valid)
+            code, z, az, raw_z, raw_az = net.encode(
+                pixels, wav, valid, return_native=True
+            )
             if z is not None:
                 refs_z = [
-                    net.visual.encode(r[:, None].movedim(-1, 2).float() / 255.0).float()
-                    / net.config.scale
+                    net.visual_grid(r[:, None].movedim(-1, 2).float() / 255.0)
                     for r in refs
                 ]
                 for prior, _, _ in past:
-                    refs_z.append(net.visual.encode(prior).float() / net.config.scale)
-                if evaluate:
-                    noise = torch.randn(z.shape, generator=gen, device=device)
-                    _, pred = net.sample(
-                        code,
-                        pixels.shape[-2:],
-                        z.size(1),
-                        a.eval_steps,
-                        refs_z,
-                        noise=noise,
-                        targets=z,
-                    )
-                else:
-                    t = net.sample_time(z, a.one_jump)
-                    zero_count += (t == 0).sum()
-                    fm, estimate = net.flow(code, z, refs_z, t=t, one_jump=a.one_jump)
-                    terms[0] = fm * n / nvis
-                    pred = net.decode(estimate, pixels.shape[-2:])
-                selection = list(range(n)) if evaluate else list(take)
+                    refs_z.append(net.visual_grid(prior))
+                t = net.sample_time(z, a.one_jump)
+                zero_count += (t == 0).sum()
+                fm, estimate = net.flow(code, z, refs_z, t=t, one_jump=a.one_jump)
+                if normalized:
+                    power[0, 0] += z.detach().square().sum()
+                    power[0, 1] += z.numel()
+                    grid_error += fm.detach() * z.numel()
+                terms[0] = fm * n / nvis
+                pred = net.decode(estimate, pixels.shape[-2:])
+                selection = list(take)
                 if selection:
-                    direct = net.decode(z[selection], pixels.shape[-2:])
+                    # Bypass both normalization and its inverse for direct losses.
+                    if net.config.native_codec:
+                        direct = net.visual.decode(raw_z[selection].float(), pixels.shape[-2:])
+                    else:
+                        direct = net.decode(z[selection], pixels.shape[-2:])
             if az is not None:
                 old = [(w, m) for _, w, m in past if w is not None]
                 oldz = (
-                    net.audio.encode(
+                    net.audio_grid(
                         torch.cat([w.masked_fill(~m, 0).reshape(-1) for w, m in old])
                     )
                     if old
@@ -127,33 +215,38 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
                     .reshape(-1, 32, 125)
                     .any(-1)
                 )
+                if normalized:
+                    # Exclude missing and partially padded 125-sample slots.
+                    full = valid.reshape(-1, 32, 125).all(-1)
+                    power[1, 0] += (az.detach().square().sum(-1) * full).sum()
+                    power[1, 1] += full.sum() * az.size(-1)
                 out = net.sound(code, az, oldz, slots[:-1])
-                audio = net.audio.decode(out).reshape_as(wav).float()
-                audio_ix = list(range(n)) if evaluate else list(take)
+                audio = net.decode_audio(out).reshape_as(wav).float()
+                audio_ix = list(take)
                 if audio_ix:
-                    ad = net.audio.decode(az[audio_ix]).float()
+                    direct_audio = raw_az if net.config.native_codec else az
+                    ad = net.audio.decode(direct_audio[audio_ix]).float()
         if kind != "image":
             history[id(row), start + n] = past + [(pixels, wav, valid)]
         if z is not None:
-            if not evaluate:
-                y, gt = pred.flatten(0, 1).float(), pixels.flatten(0, 1)
-                terms[1] = (
-                    (
-                        data.image_picture_objective(y, gt, lp)[0]
-                        if kind == "image"
-                        else data.video_picture(y, gt, lp)
-                    )
-                    * n
-                    / nvis
+            y, gt = pred.flatten(0, 1).float(), pixels.flatten(0, 1)
+            terms[1] = (
+                (
+                    data.image_picture_objective(y, gt, lp)[0]
+                    if kind == "image"
+                    else data.video_picture(y, gt, lp)
                 )
-                if selection:
-                    terms[3] = (
-                        F.mse_loss(direct.float(), pixels[selection])
-                        * len(selection)
-                        / max(counts[8], 1)
-                    )
+                * n
+                / nvis
+            )
+            if selection:
+                terms[3] = (
+                    F.mse_loss(direct.float(), pixels[selection])
+                    * len(selection)
+                    / max(counts[8], 1)
+                )
             labels = (
-                ["image"]
+                ["image"] * n
                 if kind == "image"
                 else [
                     "av" if b else "silent"
@@ -174,25 +267,32 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
                     )
         if az is not None:
             name = "av" if kind == "video" else "music"
-            scores.add(name, audio, wav, valid=valid)
-            if not evaluate:
-                terms[2] = data.audio_terms(audio, wav, valid, counts)
+            scores.add(name, audio, wav, valid=valid, source=id(row))
+            terms[2] = data.audio_terms(audio, wav, valid, counts)
             if audio_ix:
                 target = wav.reshape(n, -1)[audio_ix]
                 keep = valid.reshape(n, -1)[audio_ix]
-                scores.add(name, ad, target, True, keep)
+                scores.add(name, ad, target, True, keep, source=id(row))
                 terms[4] = (ad - target).abs().masked_select(keep).sum() / max(
                     counts[9], 1
                 )
-        if not evaluate:
-            values = torch.stack(terms)
-            (values.sum() * world).backward()
-            totals += values.detach()
+        backward_terms(terms, world, routes)
+        totals += torch.stack([v.detach() for v in terms])
         seen += n
     assert seen == a.length
-    if evaluate:
-        return scores.finish("fixed_train")
-    logs = scores.finish("train_jump" if a.one_jump else "train_interpolated", True)
+    # Reuse the training endpoint at the sampled time. Codec uses only direct spans.
+    logs = scores.finish("train_eval", True)
+    if normalized:
+        power = data.reduce_sum(power)
+        error = data.reduce_sum(grid_error)
+        levels = (power[:, 0] / power[:, 1].clamp_min(1)).sqrt()
+        for i, name in enumerate(("visual", "audio")):
+            if power[i, 1].item():
+                logs[f"train/{name}_grid_rms"] = levels[i].item()
+                logs[f"train/{name}_scale"] = net.latent_power[i].sqrt().item()
+        if power[0, 0].item() > 0:
+            logs["train/grid_relative_mse"] = (error / power[0, 0]).item()
+        net.update_power(power)
     if a.one_jump:
         logs["train/visual_t_zero_fraction"] = float(data.reduce_sum(zero_count)) / nvis
     logs.update(
@@ -202,6 +302,8 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
         }
     )
     logs["train/loss"] = sum(logs["train/" + k] for k in NAMES)
+    if normalized:
+        logs["train/endpoint_mse"] = logs.pop("train/flow")
     logs.update(
         {
             "train/" + k: v
@@ -233,7 +335,12 @@ def launch(a):
     )
     packs.shuffle_sources_after = 0
     total = math.ceil(packs.total * a.epochs / (world * a.length))
-    net = OmniV2().to(device)
+    if a.normalized_reconstruction and not (a.independent_codecs and a.one_jump):
+        raise ValueError("Normalized reconstruction requires one-jump and independent codecs")
+    net = OmniV2(Config(audio_slots=a.audio_slots, paired_audio=a.paired_audio,
+                        normalized_reconstruction=a.normalized_reconstruction,
+                        native_codec=a.native_codec)).to(device)
+    clipping = clip_groups(net) if a.normalized_reconstruction else None
     cfg = dict(
         model=asdict(net.config),
         manifests=packs.digests,
@@ -245,26 +352,62 @@ def launch(a):
             k: v for k, v in vars(a).items() if k not in ("resume", "out", "stop_after")
         },
     )
+    if not a.native_codec:
+        cfg.pop("native_codec")
+        cfg["model"].pop("native_codec")
+    if not a.normalized_reconstruction:
+        cfg.pop("normalized_reconstruction")
+        cfg["model"].pop("normalized_reconstruction")
+    if not a.independent_codecs:
+        cfg.pop("independent_codecs")
+    if not a.paired_audio:
+        cfg.pop("paired_audio")
+        cfg.pop("audio_codec_lr")
+        cfg["model"].pop("paired_audio")
+    if not a.audio_slots:
+        cfg.pop("audio_slots")
+        cfg["model"].pop("audio_slots")
     if not a.one_jump:
         cfg.pop("one_jump")  # preserve standard V2 checkpoint compatibility
     if rank == 0:
         print(json.dumps(cfg), flush=True)
     params = list(net.parameters())
     codec = list(net.visual.parameters())
-    audio = [*net.audio.parameters(), *net.sound.parameters()]
-    ids = {id(p) for p in codec + audio}
+    if a.paired_audio:
+        audio = [*net.sound.parameters(), *net.fuse.parameters()]
+        separate = [list(net.audio.parameters())]
+    else:
+        audio = [*net.audio.parameters(), *net.sound.parameters()]
+        separate = []
+    special = [codec, audio, *separate]
+    ids = {id(p) for group in special for p in group}
     main = [p for p in params if id(p) not in ids]
-    opt = torch.optim.AdamW([{"params": ps} for ps in (main, codec, audio)], fused=True)
+    groups = [main, *special]
+    rates = [a.lr, a.codec_lr, a.audio_lr]
+    if a.paired_audio:
+        rates.append(a.audio_codec_lr)
+    assert sum(map(len, groups)) == len(params)
+    opt = torch.optim.AdamW([{"params": ps} for ps in groups], fused=True)
+    routes = gradient_groups(net) if a.independent_codecs else None
+    transition = None
     step = 0
     path = Path(a.out)
     path.mkdir(exist_ok=True, parents=True)
     ck = path / "checkpoint.pt"
     if a.resume:
         state = torch.load(ck, map_location="cpu", weights_only=True, mmap=True)
-        if cfg != state["config"]:
+        previous = dict(state["config"])
+        if routes and "independent_codecs" not in previous:
+            previous["independent_codecs"] = True
+            transition = state["step"] + 1
+        if cfg != previous:
             raise ValueError("Run configuration changed")
         net.load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
+        if transition is not None:
+            # Do not carry indirect loss momentum into the two direct branches.
+            for param in routes[1] + routes[2]:
+                opt.state.pop(param, None)
         step = state["step"]
         del state
     elif ck.exists() or (path / "metrics.jsonl").exists():
@@ -293,18 +436,6 @@ def launch(a):
         def load(i):
             return data.load_cpu_pack(packs, i, a.edge, readers)
 
-        @torch.no_grad()
-        def evaluate():
-            net.eval()
-            result = objective(net, metric, fixed, 0, a, 1, device, evaluate=True)
-            net.train()
-            return result
-
-        if rank == 0:
-            fixed = load(0)
-            if not step:
-                log(evaluate())
-        barrier()
         stop = min(total, a.stop_after or total)
         future = worker.submit(load, step * world + rank)
         while step < stop:
@@ -321,12 +452,25 @@ def launch(a):
                 + 0.45
                 * math.cos(math.pi * max(0, step - a.warmup) / max(1, total - a.warmup))
             )
-            for group, rate in zip(opt.param_groups, (a.lr, a.codec_lr, a.audio_lr)):
+            for group, rate in zip(opt.param_groups, rates, strict=True):
                 group["lr"] = rate * factor
             opt.zero_grad(set_to_none=True)
-            logs = objective(net, metric, pack, idx, a, world, device)
+            logs = objective(net, metric, pack, idx, a, world, device, routes)
             data.sync_gradients(params, device)
-            norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
+            if clipping:
+                norm = clip_modules(clipping, logs, device)
+                logs["train/independent_codecs"] = 1
+            elif routes:
+                norms = torch.stack([
+                    torch.nn.utils.clip_grad_norm_(ps, 1.0, error_if_nonfinite=True).to(device)
+                    for ps in routes
+                ])
+                norm = norms.norm()
+                logs["train/independent_codecs"] = 1
+                for key, val in zip(("main", "visual_codec", "audio_codec"), norms.tolist()):
+                    logs[f"train/{key}_grad_norm"] = val
+            else:
+                norm = torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
             if step == 1 or step % 16 == 0:
                 for k, m in [
                     ("compress", net.reader),
@@ -339,7 +483,7 @@ def launch(a):
                         p.grad.norm() for p in m.parameters() if p.grad is not None
                     ]
                     if grads:
-                        logs["audit/" + k + "_grad"] = torch.stack(grads).norm().item()
+                        logs["train/audit/" + k + "_grad"] = torch.stack(grads).norm().item()
             if step == 1:
                 probes = {
                     "queries": net.reader.queries,
@@ -350,6 +494,11 @@ def launch(a):
                     "audio_encoder": net.audio.analysis.weight,
                     "visual_encoder": net.visual.analysis.weight,
                 }
+                if a.paired_audio:
+                    probes.update(audio_compress=net.sound.compress.weight,
+                                  audio_expand=net.sound.out.weight)
+                if a.audio_slots:
+                    probes.update(audio_join=net.sound.join.weight, audio_local=net.sound.local.weight)
                 before = {
                     k: p.detach().clone()
                     for k, p in probes.items()
@@ -358,7 +507,7 @@ def launch(a):
             opt.step()
             if step == 1:
                 for key, old in before.items():
-                    logs[f"audit/{key}_delta"] = (
+                    logs[f"train/audit/{key}_delta"] = (
                         (probes[key].detach() - old).norm().item()
                     )
             torch.cuda.synchronize()
@@ -375,9 +524,10 @@ def launch(a):
                     "train/peak_gib": torch.cuda.max_memory_allocated() / 2**30,
                 }
             )
-            if step in (8, 32) or step % a.eval_every == 0 or step == stop:
+            if a.paired_audio:
+                logs["train/audio_codec_lr"] = a.audio_codec_lr * factor
+            if step in (8, 32, transition) or step % a.eval_every == 0 or step == stop:
                 if rank == 0:
-                    logs.update(evaluate())
                     tmp = ck.with_suffix(".tmp")
                     torch.save(
                         dict(
@@ -409,18 +559,24 @@ if __name__ == "__main__":
         epochs=20,
         warmup=128,
         workers=3,
-        eval_every=64,
-        eval_steps=2,
+        eval_every=64,  # Legacy checkpoint interval. No separate evaluation pass.
+        eval_steps=2,  # Kept for compatibility with saved run configurations.
         stop_after=0,
         lr=0.0001,
         codec_lr=0.00003,
         audio_lr=0.0005,
+        audio_codec_lr=0.0005,
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
     p.add_argument(
         "--one-jump",
         action="store_true",
-        help="25% pure noise, otherwise a detached Euler step from 0 to t",
+        help="25%% pure noise, otherwise a detached Euler step from 0 to t",
     )
+    p.add_argument("--paired-audio", action="store_true")
+    p.add_argument("--audio-slots", action="store_true")
+    p.add_argument("--normalized-reconstruction", action="store_true")
+    p.add_argument("--independent-codecs", action="store_true")
+    p.add_argument("--native-codec", action="store_true")
     p.add_argument("--resume", action="store_true")
     launch(p.parse_args())
