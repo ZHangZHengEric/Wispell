@@ -95,6 +95,7 @@ CELL_ARMS = (
     "frame_local",
     "frame_rank",
     "frame_rank_motion",
+    "frame_dense_av",
     "frame_feedback",
     "frame_rank_local",
     "frame_tiles",
@@ -208,7 +209,7 @@ def configure(net, arm="aligned"):
             if arm in ("frame_local", "frame_rank_local"):
                 net.visual.head.core.remove_transformer()
             rank_motion = arm in (
-                "frame_rank_motion", "frame_rank_local", "frame_evidence", "frame_tiles",
+                "frame_rank_motion", "frame_dense_av", "frame_rank_local", "frame_evidence", "frame_tiles",
                 "frame_feedback",
             )
             if arm == "frame_motion" or rank_motion:
@@ -219,6 +220,10 @@ def configure(net, arm="aligned"):
                 from rank_condition import install_rank
 
                 install_rank(net)
+            if arm == "frame_dense_av":
+                from dense_av import install as install_dense_av
+
+                install_dense_av(net)
             if arm == "frame_tiles":
                 from tile_transformer import install_tiles
 

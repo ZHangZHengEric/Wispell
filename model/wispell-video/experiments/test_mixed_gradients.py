@@ -45,6 +45,42 @@ def distributed_case(rank, rendezvous):
 
 
 class MixedGradientsTest(unittest.TestCase):
+    def test_grid_only_updates_head_while_picture_reaches_condition(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from train_mixed_reconstruction import span_losses
+
+        def run(local):
+            head = torch.nn.Linear(1, 1, bias=False)
+            head.weight.data.fill_(3)
+            condition = torch.tensor([[2.0]], requires_grad=True)
+            decoder = torch.tensor(0.5, requires_grad=True)
+
+            def reconstruct(x, **kwargs):
+                grid = head(kwargs["block_condition"])
+                return grid.square().mean(), grid * decoder
+
+            net = SimpleNamespace(visual=SimpleNamespace(head=head), reconstruct_image=reconstruct)
+            with (
+                patch("train_mixed_reconstruction.rgb", return_value=torch.ones(1, 1)),
+                patch("torch.autocast", return_value=nullcontext()),
+            ):
+                losses = span_losses(
+                    net, None, ("image", None, 0, 1, None, None), [], (1, 3), 0,
+                    1, "cpu", 1, loaded=(torch.ones(1), None, None, None),
+                    condition=condition, endpoint_loss="rgb_mse",
+                    local_grid_scale=2 if local else None,
+                )
+            (losses.sum() * 2).backward()
+            return losses.detach(), head.weight.grad, condition.grad, decoder.grad
+
+        original, local = run(False), run(True)
+        for i in (0, 1, 3):
+            torch.testing.assert_close(local[i], original[i])
+        self.assertEqual(original[2].item(), 21.0)
+        self.assertEqual(local[2].item(), 3.0)
+
     def test_draw_is_invariant_to_pack_and_rank_boundaries(self):
         n = 4 * 12 * 13
         entire = shared_codec_positions(0, n, 1981)

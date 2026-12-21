@@ -62,6 +62,14 @@ class SpatialEndpoint(micro.MeasuredField):
     def prepare(self, hidden, history, *, memory=None):
         if not getattr(self, "full_condition", False):
             return super().prepare(hidden, history, memory=memory)
+        if hasattr(self, "av_writer"):
+            from dense_av import layout as dense_layout
+
+            layout, raw, present = hidden
+            prev = history[-1][..., -256:].float()
+            return self.core.prepare(raw, history, memory=memory), dense_layout(
+                self, layout, prev, present
+            )
         layout, raw = hidden
         prev = history[-1][..., -256:].float()
         if hasattr(self, "shift_basis"):

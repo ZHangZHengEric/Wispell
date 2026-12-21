@@ -12,6 +12,9 @@ def route(net, hidden, full, audio, keep, audit=False):
     if hasattr(net, "reader"):
         params += tuple(net.reader.parameters())
         names += tuple("reader." + name for name, _ in net.reader.named_parameters())
+    if hasattr(net.fusion, "audio_features"):
+        params += tuple(net.fusion.audio_features.parameters())
+        names += tuple("wave_encoder." + name for name, _ in net.fusion.audio_features.named_parameters())
     if hasattr(net, "wave_encoder"):
         params += tuple(net.wave_encoder.parameters())
         names += tuple(

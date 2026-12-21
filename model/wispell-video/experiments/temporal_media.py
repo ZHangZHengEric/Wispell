@@ -124,6 +124,8 @@ class TemporalAVReconstructor(JointAVReconstructor):
                 sound = match_slots(sound, codes, self.sound.analysis.weight)
         if getattr(self.visual.head, "full_condition", False):
             visual = (visual, block_condition)
+            if hasattr(self.visual.head, "av_writer"):
+                visual += (present,)
         prev = clip[:-1]
         history, offset = self.visual_history(prev, spatial_prefix)
         loss_or_codec, pred = self.visual(

@@ -112,7 +112,8 @@ def decode_future(net, kind, previous, condition, previous_mask, seed, *, contro
     prev = net.visual.encode(previous)
     history = nn.functional.linear(coarse, net.visual.analysis.flatten(1)).flatten(-2)
     memory = history_memories(head.memory, history, prev, start)
-    prepared = head.prepare((visual, condition), [prev], memory=memory)
+    fields = (visual, condition, active) if hasattr(head, "av_writer") else (visual, condition)
+    prepared = head.prepare(fields, [prev], memory=memory)
     if controls is not None:
         controls["slots"] = slots
         controls["projector"] = net.visual.decode(prepared[1], *previous.shape[2:4])

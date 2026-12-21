@@ -116,6 +116,10 @@ class MicroMedia(ConditionalMedia):
             z = self.visual.encode(x[1:])
             prev = self.visual.encode(x[:-1, -1:])
             present = valid.reshape(len(z), -1).any(-1)
+            if hasattr(self.reader, "av"):
+                from dense_av import observe
+
+                return observe(self, z, prev, wave, valid, present), 1 + present.long()
             code = encode_motion(self, z, prev, present)
             if present.any():
                 audio = self.sound.encode_blocks(wave.masked_fill(~valid, 0))[0]

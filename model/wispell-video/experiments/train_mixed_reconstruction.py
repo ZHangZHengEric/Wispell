@@ -276,6 +276,7 @@ def span_losses(
     endpoint_loss="picture",
     quality=None,
     split_audio=False,
+    local_grid_scale=None,
 ):
     kind, row, start, n, wave, valid = item
     flow = picture = direct = audio = torch.zeros((), device=device)
@@ -365,6 +366,12 @@ def span_losses(
     if codes is not None:
         coeff = audio_coefficient_loss(codes, wave, valid, inverse, valid_patches)
     weight = n / max(1, sum(counts[:2]))
+    if local_grid_scale is not None and kind != "music":
+        # Only the auxiliary grid loss is restricted. The same forward graph
+        # still carries the decoded picture loss back to the packed condition.
+        targets = tuple(p for p in net.visual.head.parameters() if p.requires_grad)
+        torch.autograd.backward(flow * weight * local_grid_scale, inputs=targets, retain_graph=True)
+        flow = flow.detach()
     return torch.stack(
         (
             flow * weight,
@@ -511,6 +518,8 @@ def main(a):
         )
     }
     signature.update(manifests=packs.digests, world=world)
+    if a.head_only_grid:
+        signature["head_only_grid"] = True
     if a.endpoint_loss != "picture":
         signature["endpoint_loss"] = a.endpoint_loss
     if a.video_codec_loss != "picture":
@@ -879,6 +888,7 @@ def main(a):
                 image_codec_loss=a.image_codec_loss,
                 quality=quality,
                 split_audio=a.cross_keep != 1,
+                local_grid_scale=world if a.head_only_grid else None,
                 endpoint_loss=a.endpoint_loss,
             )
             if audit_step and not audited and kind == "video" and item[-1].any():
@@ -1104,6 +1114,8 @@ def cli(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--modality-probe", action="store_true",
                    help="Audit per-modality gradients in single-GPU Micro training.")
+    p.add_argument("--head-only-grid", action="store_true",
+                   help="Restrict auxiliary grid gradients to the visual head.")
     p.add_argument("--micro-checkpoint",type=Path)
     p.add_argument("--spatial-code", action="store_true")
     p.add_argument("--conditional-flow", action=argparse.BooleanOptionalAction,
