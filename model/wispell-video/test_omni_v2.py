@@ -1,0 +1,108 @@
+import unittest
+import torch
+from unittest.mock import patch
+from wispell_video.omni_v2 import Config, OmniV2
+
+
+class Check(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(19)
+        torch.set_num_threads(2)
+        self.net = OmniV2(
+            Config(
+                width=64, read=32, queries=3, read_layers=2, dit=32, depth=2, audio=32
+            )
+        )
+
+    def test_flow(self):
+        m = self.net
+        z = torch.randn(2, 4, 2, 3, 256, requires_grad=True)
+        noise = torch.randn_like(z)
+        t = torch.tensor([0.0, 0.8])
+        c = torch.randn(2, 64)
+
+        def velocity(state, time, prepared):
+            torch.testing.assert_close(
+                state, torch.lerp(noise, z, t[:, None, None, None, None])
+            )
+            return z.detach() - noise
+
+        with patch.object(m.dit, "forward", side_effect=velocity) as head:
+            loss, out = m.flow(c, z, t=t, noise=noise)
+            self.assertEqual(loss.item(), 0)
+            self.assertEqual(head.call_count, 1)
+            torch.testing.assert_close(out, z)
+        for steps in (1, 2, 4, 8, 16, 32):
+            with patch.object(
+                m.dit, "forward", return_value=z.detach() - noise
+            ) as head:
+                out, rgb = m.sample(c, (27, 43), 4, steps, noise=noise)
+                self.assertEqual(head.call_count, steps)
+                torch.testing.assert_close(out, z, atol=1e-5, rtol=1e-5)
+                self.assertEqual(rgb.shape, (2, 4, 3, 27, 43))
+
+    def test_history(self):
+        m = self.net
+        c = torch.randn(3, 64)
+        z = torch.randn(3, 4, 2, 3, 256, requires_grad=True)
+        noise = torch.randn_like(z)
+        refs = [torch.randn(1, 1, 4, 2, 256, requires_grad=True)]
+
+        def run(z):
+            return m.dit(noise, torch.zeros(3), m.dit.prepare(c, z.shape, refs, z))
+
+        out = run(z)
+        dg, dr = torch.autograd.grad(out[1].square().mean(), (z, refs[0]))
+        self.assertGreater(dr.norm(), 0)
+        self.assertGreater(dg[0].norm(), 0)
+        self.assertEqual(dg[1:].count_nonzero(), 0)
+        for i in range(3):
+            prefix = refs + ([z[:i]] if i else [])
+            single = m.dit(
+                noise[i : i + 1],
+                torch.zeros(1),
+                m.dit.prepare(c[i : i + 1], z[i : i + 1].shape, prefix),
+            )
+            torch.testing.assert_close(single[0], out[i], atol=2e-5, rtol=2e-5)
+        a = torch.randn(3, 32, 64, requires_grad=True)
+        y = m.sound(c, a)
+        g = torch.autograd.grad(y[1].square().mean(), a)[0]
+        self.assertGreater(g[0].norm(), 0)
+        self.assertEqual(g[1:].count_nonzero(), 0)
+
+    def test_routes(self):
+        m = self.net
+        v = torch.rand(2, 4, 3, 31, 48)
+        w = torch.randn(2, 4000, requires_grad=True)
+        mask = torch.ones_like(w, dtype=torch.bool)
+        mask[1] = False
+        c, z, a = m.encode(v, w, mask)
+        pure = m.encode(v)[0]
+        torch.testing.assert_close(c[1], pure[1])
+        torch.testing.assert_close(m.encode(v[:, :1])[0].shape, (2, 64))
+        self.assertEqual(m.encode(wave=w)[0].shape, (2, 64))
+        flow, y = m.flow(c, z)
+        flow.backward(retain_graph=True)
+        for part in [
+            m.reader.queries,
+            m.visual.analysis.weight,
+            m.fuse.weight,
+            m.audio.analysis.weight,
+            *[b.mod.weight for b in m.dit.blocks],
+        ]:
+            self.assertTrue(torch.isfinite(part.grad).all())
+            self.assertGreater(part.grad.norm(), 0)
+        self.assertEqual(w.grad[1].count_nonzero(), 0)
+        self.assertIsNone(m.visual.synthesis.weight.grad)
+        rgb = m.decode(y, (31, 48))
+        sound = m.audio.decode(m.sound(c, a))
+        (rgb.square().mean() + sound.square().mean()).backward()
+        self.assertGreater(m.visual.synthesis.weight.grad.norm(), 0)
+        self.assertGreater(m.audio.synthesis.weight.grad.norm(), 0)
+        self.assertTrue(all(p.grad is not None for p in m.parameters()))
+
+    def test_compression_independent_of_pack_offset(self):
+        z = torch.randn(3, 4, 2, 3, 256)
+        whole = self.net.reader(z)
+        separate = torch.cat([self.net.reader(row) for row in z.split(1)])
+        torch.testing.assert_close(whole, separate, atol=1e-5, rtol=1e-5)
