@@ -7,16 +7,16 @@ final class LabDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct ShiyanLabApp: App {
+struct WispellLabApp: App {
     @NSApplicationDelegateAdaptor(LabDelegate.self) var delegate
     @StateObject private var lab = Lab()
     var body: some Scene {
-        Window("拾言实验室", id: "lab") {
+        Window("Wispell Lab", id: "lab") {
             Workbench(lab: lab).onAppear { delegate.lab = lab; NSApp.activate(ignoringOtherApps: true) }
         }.defaultSize(width: 1120, height: 788)
         .commands {
             CommandGroup(after: .newItem) {
-                Button("载入 Shiyan 1 模型…") { lab.chooseModel() }.keyboardShortcut("o").disabled(lab.busy)
+                Button("载入 Wispell 1 模型…") { lab.chooseModel() }.keyboardShortcut("o").disabled(lab.busy)
             }
         }
     }

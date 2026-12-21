@@ -7,9 +7,9 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
-from shiyan.agent import AGENT_TEMPLATE, AgentThinkingBudget, agent_generation_inputs, assistant_efforts, training_effort
-from shiyan.data import build_dataset, sft_example
-from shiyan.tokenizer import CONTROL, TOKENIZER_SPECIAL_TOKENS
+from wispell.agent import AGENT_TEMPLATE, AgentThinkingBudget, agent_generation_inputs, assistant_efforts, training_effort
+from wispell.data import build_dataset, sft_example
+from wispell.tokenizer import CONTROL, TOKENIZER_SPECIAL_TOKENS
 
 
 class AgentFormatTest(unittest.TestCase):
@@ -197,7 +197,7 @@ class AgentFormatTest(unittest.TestCase):
     def test_pretokenized_sessions_match_raw_and_filter_by_context(self):
         import hashlib
         from scripts.corpus import cache_agent_sft
-        from shiyan.sft_cache import cache_identity
+        from wispell.sft_cache import cache_identity
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

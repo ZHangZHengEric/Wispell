@@ -3,9 +3,9 @@ __pycache__/
 *.egg-info/
 runs/
 
-# Local Shiyan Video runs, samples and checkpoints
-/work/shiyan-video/
-/model/shiyan-video/**/*.pt
-/model/shiyan-video/**/*.safetensors
-/model/shiyan-video/**/*.mp4
-/model/shiyan-video/**/*.svg
+# Local Wispell Video runs, samples and checkpoints
+/work/wispell-video/
+/model/wispell-video/**/*.pt
+/model/wispell-video/**/*.safetensors
+/model/wispell-video/**/*.mp4
+/model/wispell-video/**/*.svg

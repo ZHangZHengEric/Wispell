@@ -21,7 +21,7 @@ PORT=8000 GPU_MEMORY_UTILIZATION=0.15 bash scripts/serve_vllm.sh "$MODEL" "$GPU"
 curl -fsS http://127.0.0.1:8000/v1/models
 curl -fsS http://127.0.0.1:8000/v1/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"shiyan","prompt":"客户将订购数量从两台改为","max_tokens":16,"temperature":0}'
+  -d '{"model":"wispell","prompt":"客户将订购数量从两台改为","max_tokens":16,"temperature":0}'
 ```
 
 预训练 checkpoint 适合测试文本续写和延迟。用 SFT 权重做结构化抽取时，按[训练指南](training.md#调用模型)构造消息和 `submit_extraction` 定义，用同一 tokenizer 的 `apply_chat_template(..., tokenize=True, add_generation_prompt=True)` 得到 ID 列表，传入上面接口的 `prompt` 字段。客户端可设置 `stop: ["<|im_end|>"]`，解析返回文本中的函数名和参数，并按原 schema 校验。

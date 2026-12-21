@@ -1,6 +1,6 @@
-# 拾言 Agent SFT 训练与验收
+# Wispell Agent SFT 训练与验收
 
-正式 SFT 统一从 `/gfs/zhangzheng/shiyan/prepared/sft` 读取 `train` 和 `validation`。这套数据包含主语料、身份数据和成对会话。每场有思考的会话增加一份关闭思考的样本，两种形式留在同一划分中。训练按完整会话长度筛选样本。历史语料和制备结果见 `cache/sft/history`。[成对语料统计](../reference/agent-sft-paired-20261129.json)
+正式 SFT 统一从 `/gfs/zhangzheng/wispell/prepared/sft` 读取 `train` 和 `validation`。这套数据包含主语料、身份数据和成对会话。每场有思考的会话增加一份关闭思考的样本，两种形式留在同一划分中。训练按完整会话长度筛选样本。历史语料和制备结果见 `cache/sft/history`。[成对语料统计](../reference/agent-sft-paired-20261129.json)
 
 训练机 `rcrai-4090` 的 `agent-sft-v2.1/` 目录保留历史报告、配方和隔离记录。该快照验收时，消息和工具定义占 **24,204,363,977 字节（24.20 GB）**，训练 1,234,438 场，验证 12,451 场。每行是一场完整会话。[分片与哈希](../reference/agent-sft-v2-report.json) · [固定来源与许可](agent-sft.md)
 
@@ -14,7 +14,7 @@
 
 从含一至两个调用回合的显式推理样本中，按原始行号取模选约四分之一改为直接回答，每场只进入一个集合。发布方可能用推理生成过直接回答，`native_direct` 仅描述公开样本的形态。删除思考字段保留了老师的动作和答案，学生能否在关闭思考时完成同样的任务，需要单独评测。一般会话按规范化首个用户请求分组留出约 1%，身份种子单独指定 10 场训练、2 场验证。相近改写和跨语言重复仍可能存在。
 
-身份规则命中 6 场。另隔离正文带显式分析标记等问题的 475 场，及预览确认存在错误的 1 场 Aya 回答。`excluded/` 按来源记录原始行号和原因。业务客服角色、验证客户身份以及正常讨论第三方模型属于有效任务上下文。规则可能漏掉间接身份问答。[项目身份种子](../../data/agent/shiyan-identity.jsonl)
+身份规则命中 6 场。另隔离正文带显式分析标记等问题的 475 场，及预览确认存在错误的 1 场 Aya 回答。`excluded/` 按来源记录原始行号和原因。业务客服角色、验证客户身份以及正常讨论第三方模型属于有效任务上下文。规则可能漏掉间接身份问答。[项目身份种子](../../data/agent/wispell-identity.jsonl)
 
 **中文覆盖**为 107,418 场，占 8.61%。实际使用工具的 767,111 场中，仅 499 场中文，约 0.065%。中文数学样本主要是中文题面和解答配英文推理。要评测中文 Agent，宜单列澄清、用户改口、参数纠错和读取工具返回，按中文助手目标 token 与任务成功率衡量。
 
@@ -40,10 +40,10 @@ off    <|assistant|>\n<|think_start|>reasoning_effort=off\n<|think_end|>   ← �
 medium <|assistant|>\n<|think_start|>reasoning_effort=medium\n             ← 下一 token 开始思考，可提前结束
 ```
 
-优先读取每条助手消息的 `reasoning_effort`。旧训练记录可以用行级标签作为可训练轮的默认值。缺少标签时，用拾言 tokenizer 分别计算各轮思考的 token 数。1–128 为 low，129–512 为 medium，513 及以上为 high。这是长度弱标签。任务难度、决策正确性和模型是否值得花更多计算，需要用同题跨档评测。SFT 教模型响应档位，推理程序可选地限制显式思考长度；后续 RL 可同时考虑工具执行、最终任务成功率和 token 成本。[Qwen3 模式融合训练](https://qwenlm.github.io/blog/qwen3/)
+优先读取每条助手消息的 `reasoning_effort`。旧训练记录可以用行级标签作为可训练轮的默认值。缺少标签时，用Wispell tokenizer 分别计算各轮思考的 token 数。1–128 为 low，129–512 为 medium，513 及以上为 high。这是长度弱标签。任务难度、决策正确性和模型是否值得花更多计算，需要用同题跨档评测。SFT 教模型响应档位，推理程序可选地限制显式思考长度；后续 RL 可同时考虑工具执行、最终任务成功率和 token 成本。[Qwen3 模式融合训练](https://qwenlm.github.io/blog/qwen3/)
 
 ```python
-from shiyan.agent import agent_generation_inputs
+from wispell.agent import agent_generation_inputs
 
 # tokenizer 与 model 来自保存后的 Agent SFT checkpoint
 options = agent_generation_inputs(
@@ -62,10 +62,10 @@ completion = result[0, options["input_ids"].shape[1]:]
 从仓库根目录执行。环境需安装项目的训练依赖，将 `BASE_CHECKPOINT` 指向实际预训练检查点，`OUT` 指向新的训练输出目录。
 
 ```bash
-POOL=/gfs/zhangzheng/shiyan/prepared/sft
+POOL=/gfs/zhangzheng/wispell/prepared/sft
 scripts/sft.sh --sft_format agent \
   --train_file "$POOL/train" --validation_file "$POOL/validation" \
-  --tokenizer_dir /gfs/zhangzheng/shiyan/prepared/tokenizer-v1 \
+  --tokenizer_dir /gfs/zhangzheng/wispell/prepared/tokenizer-v1 \
   --init_from "$BASE_CHECKPOINT" --output_dir "$OUT" --max_seq_length 2048 \
   --do_eval true --eval_strategy steps --per_device_train_batch_size 1
 ```
@@ -75,7 +75,7 @@ scripts/sft.sh --sft_format agent \
 ## 复核
 
 ```bash
-python scripts/corpus/curate_agent_sft.py "$V1_POOL" data/agent/shiyan-identity.jsonl "$NEW_POOL"
+python scripts/corpus/curate_agent_sft.py "$V1_POOL" data/agent/wispell-identity.jsonl "$NEW_POOL"
 python scripts/corpus/audit_agent_sft.py "$NEW_POOL" "$NEW_POOL/audit"
 python -m scripts.corpus.check_agent_previews "$NEW_POOL/audit/previews.jsonl.gz" "$TOKENIZER_DIR" preview-report.json
 ```
@@ -96,7 +96,7 @@ python -m scripts.corpus.check_agent_previews "$NEW_POOL/audit/previews.jsonl.gz
 | UltraChat 三个多轮分片 | 192 | 145 |
 | 中文 Glaive 工具调用 | 36 | 36 |
 | Aya 中文问答 | 64 | 64 |
-| 拾言身份 QA | 12 | 12 |
+| Wispell身份 QA | 12 | 12 |
 | **合计** | **601** | **320** |
 
 按分片定额抽样有意覆盖小来源，不能从 320/601 推算全库保留率。当前默认 2K 工作点会跳过大部分长 Agent 轨迹。24.20 GB 衡量完整会话池，2K 条件下全库实际可训规模尚未计量。预览的档位分布为 off 318、low 10、medium 122、high 151，属于初版长度分桶的结果。

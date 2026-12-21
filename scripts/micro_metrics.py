@@ -11,7 +11,7 @@ import swanlab
 pid = int(Path("formal.pid").read_text())
 process = Path(f"/proc/{pid}/cmdline")
 identity = process.read_bytes()
-if b"shiyan.train" not in identity or b"20epochs" in identity:
+if b"wispell.train" not in identity or b"20epochs" in identity:
     raise RuntimeError("Unexpected trainer")
 
 
@@ -43,8 +43,8 @@ settings = swanlab.Settings(
 )
 run = swanlab.init(
     workspace="qiaoba",
-    project="shiyan",
-    name=os.environ.get("SHIYAN_RUN_NAME", "shiyan-micro-4096-8k-20ep"),
+    project="wispell",
+    name=os.environ.get("WISPELL_RUN_NAME", "wispell-micro-4096-8k-20ep"),
     mode="online",
     on_online_error="raise",
     settings=settings,

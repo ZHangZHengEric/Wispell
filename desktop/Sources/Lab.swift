@@ -131,7 +131,7 @@ final class Lab: ObservableObject {
     init() {
         resources = Bundle.main.resourceURL ?? URL(fileURLWithPath: ".")
         support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("ShiyanLab")
+            .appendingPathComponent("WispellLab")
         let bundled = (try? String(contentsOf: resources.appendingPathComponent("initial-model.txt"), encoding: .utf8)) ?? ""
         let saved = UserDefaults.standard.string(forKey: "modelPath") ?? ""
         let path = FileManager.default.fileExists(atPath: saved + "/config.json") ? saved : bundled
@@ -153,7 +153,7 @@ final class Lab: ObservableObject {
               ["model.safetensors", "model.safetensors.index.json"].contains(where: {
                   FileManager.default.fileExists(atPath: path + "/" + $0)
               }) else {
-            error = "请选择包含 Shiyan 1 配置、tokenizer.json 和 safetensors 权重的 checkpoint 文件夹。"
+            error = "请选择包含 Wispell 1 配置、tokenizer.json 和 safetensors 权重的 checkpoint 文件夹。"
             return
         }
         guard model != path else { return }

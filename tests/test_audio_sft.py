@@ -1,6 +1,6 @@
 import unittest
 
-from shiyan.audio_sft import conversation, sample_epoch
+from wispell.audio_sft import conversation, sample_epoch
 
 
 class AudioSFTTest(unittest.TestCase):

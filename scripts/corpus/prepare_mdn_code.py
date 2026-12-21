@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 from transformers import AutoTokenizer
 
-from shiyan.data import build_dataset
+from wispell.data import build_dataset
 if __package__:
     from .prepare_pretrain import EMAIL
 else:

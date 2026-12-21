@@ -9,7 +9,7 @@ from tokenizers import Tokenizer, models, pre_tokenizers
 from torch.utils.data import DataLoader
 from transformers import PreTrainedTokenizerFast, default_data_collator
 
-from shiyan.data import build_dataset
+from wispell.data import build_dataset
 
 
 class PretrainPackingTest(unittest.TestCase):

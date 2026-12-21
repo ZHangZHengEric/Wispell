@@ -1,8 +1,8 @@
 {
-  "raw_path": "/gfs/zhangzheng/shiyan/sft-raw-20gb-20261129",
-  "ready_path": "/gfs/zhangzheng/shiyan/sft-ready-20gb-20261129",
-  "token_cache_path": "/gfs/zhangzheng/shiyan/sft-tokens-20gb-20261129",
-  "receipt_dir": "/gfs/zhangzheng/shiyan/runs/sft-rebuild-20gb-20261129",
+  "raw_path": "/gfs/zhangzheng/wispell/sft-raw-20gb-20261129",
+  "ready_path": "/gfs/zhangzheng/wispell/sft-ready-20gb-20261129",
+  "token_cache_path": "/gfs/zhangzheng/wispell/sft-tokens-20gb-20261129",
+  "receipt_dir": "/gfs/zhangzheng/wispell/runs/sft-rebuild-20gb-20261129",
   "raw_languages": {
     "zh": {
       "bytes": 7000244978,
@@ -167,7 +167,7 @@
         }
       },
       "identity": {
-        "format": "shiyan-agent-arrow-v1",
+        "format": "wispell-agent-arrow-v1",
         "tokenizer_sha256": "663a60c9d15124d2cb683cf5fc146a4a743dbaeb9ecbf3cf4b6d0179c6f1dcc6",
         "encoder_sha256": "2f7160fb7f80dbba18a9d976d70cd99de0b41000fb8d1b5e161d16a8be4d7020"
       },
@@ -209,7 +209,7 @@
         }
       },
       "identity": {
-        "format": "shiyan-agent-arrow-v1",
+        "format": "wispell-agent-arrow-v1",
         "tokenizer_sha256": "663a60c9d15124d2cb683cf5fc146a4a743dbaeb9ecbf3cf4b6d0179c6f1dcc6",
         "encoder_sha256": "2f7160fb7f80dbba18a9d976d70cd99de0b41000fb8d1b5e161d16a8be4d7020"
       },

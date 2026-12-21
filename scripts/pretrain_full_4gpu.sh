@@ -20,14 +20,14 @@ if [[ ! "$CUDA_VISIBLE_DEVICES" =~ ^[0-9]+(,[0-9]+){3}$ ]] ||
 fi
 
 distributed_args=()
-case "${SHIYAN_DISTRIBUTED_BACKEND:-zero2}" in
+case "${WISPELL_DISTRIBUTED_BACKEND:-zero2}" in
   ddp) distributed_args+=(--ddp_find_unused_parameters false) ;;
   zero2) distributed_args+=(--deepspeed "$repo_dir/configs/zero2.json") ;;
-  *) printf 'SHIYAN_DISTRIBUTED_BACKEND must be ddp or zero2.\n' >&2; exit 2 ;;
+  *) printf 'WISPELL_DISTRIBUTED_BACKEND must be ddp or zero2.\n' >&2; exit 2 ;;
 esac
 
 interval=500
-exec torchrun --standalone --nproc-per-node=4 -m shiyan.train \
+exec torchrun --standalone --nproc-per-node=4 -m wispell.train \
   --train_file "$data/train" --validation_file "$data/validation" \
   --tokenizer_dir "$tokenizer" --init_from "$checkpoint" --output_dir "$output" \
   --stage pretrain --bf16 true --attention_backend packed_sliding_flex --max_seq_length 2048 \
@@ -38,5 +38,5 @@ exec torchrun --standalone --nproc-per-node=4 -m shiyan.train \
   --eval_on_start true --eval_strategy steps --eval_steps "$interval" \
   --save_strategy steps --save_steps "$interval" --save_total_limit 4 \
   --logging_first_step true --logging_steps 20 --include_num_input_tokens_seen true \
-  --disable_tqdm true --seed 44 --report_to "${SHIYAN_REPORT_TO:-none}" \
-  --run_name "${SHIYAN_RUN_NAME:-$(basename -- "$output")}" "${distributed_args[@]}" "$@"
+  --disable_tqdm true --seed 44 --report_to "${WISPELL_REPORT_TO:-none}" \
+  --run_name "${WISPELL_RUN_NAME:-$(basename -- "$output")}" "${distributed_args[@]}" "$@"

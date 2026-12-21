@@ -124,7 +124,7 @@ def write_parallel(path, selection, shards, controls, checksum, args, train):
     required = 2 * train["body_tokens"] + 12 * train["documents"]
     if disk_usage(args.part_staging).free < required:
         raise ValueError("Insufficient temporary space for packed shards")
-    with TemporaryDirectory(prefix="shiyan-packed-parts-", dir=args.part_staging) as tmp:
+    with TemporaryDirectory(prefix="wispell-packed-parts-", dir=args.part_staging) as tmp:
         parts = [(Path(tmp) / str(index), rows, shards[index]) for index, rows in selection.items()]
         with ProcessPoolExecutor(
             max_workers=args.workers, mp_context=get_context("spawn"), initializer=init_worker,

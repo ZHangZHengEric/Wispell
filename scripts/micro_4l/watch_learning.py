@@ -10,7 +10,7 @@ from statistics import mean
 pid = int(Path("formal.pid").read_text())
 cmd = Path(f"/proc/{pid}/cmdline")
 identity = cmd.read_bytes()
-if b'shiyan.train' not in identity or str(Path.cwd()).encode() not in identity:
+if b'wispell.train' not in identity or str(Path.cwd()).encode() not in identity:
     raise RuntimeError("Unexpected trainer")
 tokens_per_step = 983040
 state = {"step": 0, "anomalies": 0, "trainer_pid": pid}

@@ -3,9 +3,9 @@ requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "shiyan"
+name = "wispell"
 version = "0.1.0"
-description = "Flux · 全模态实时生成模型"
+description = "Wispell · 全模态实时生成模型"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -33,16 +33,16 @@ three-d = [
 ]
 
 [project.urls]
-Repository = "https://github.com/ZHangZHengEric/Flux"
+Repository = "https://github.com/ZHangZHengEric/Wispell"
 
 [project.scripts]
-shiyan-tokenizer = "shiyan.tokenizer:main"
-shiyan-train = "shiyan.train:main"
-shiyan-3d = "shiyan.three_d.__main__:main"
+wispell-tokenizer = "wispell.tokenizer:main"
+wispell-train = "wispell.train:main"
+wispell-3d = "wispell.three_d.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["model"]
-include = ["shiyan", "shiyan.*"]
+include = ["wispell", "wispell.*"]
 
 [tool.setuptools.package-data]
-shiyan = ["chat_template.jinja", "agent_chat_template.jinja"]
+wispell = ["chat_template.jinja", "agent_chat_template.jinja"]

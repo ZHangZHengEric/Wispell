@@ -1,7 +1,7 @@
 from pathlib import Path
 import torch
 from transformers import AutoConfig,AutoModelForCausalLM
-from shiyan.moe import register_moe
+from wispell.moe import register_moe
 register_moe()
 cfg=AutoConfig.from_pretrained('init',local_files_only=True)
 assert (cfg.num_hidden_layers,cfg.hidden_size,cfg.dense_prefix_layers,cfg.num_attention_heads)==(4,4096,1,32)

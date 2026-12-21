@@ -43,7 +43,7 @@ fi
 echo "Micro batch=$batch accumulation=$accum tokens_per_update=$tokens"
 export PYTHONPATH="$root/model${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,3,4,7}
-export SHIYAN_REPORT_TO=${SHIYAN_REPORT_TO:-swanlab}
+export WISPELL_REPORT_TO=${WISPELL_REPORT_TO:-swanlab}
 export NPROC_PER_NODE=4
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 python - "$init" "$data" <<'PY'
@@ -51,7 +51,7 @@ import hashlib, json, sys
 from pathlib import Path
 init, data = map(Path, sys.argv[1:])
 cfg = json.loads((init / "config.json").read_text())
-if cfg["model_type"] != "shiyan_moe" or cfg["hidden_size"] not in (3072, 4096):
+if cfg["model_type"] != "wispell_moe" or cfg["hidden_size"] not in (3072, 4096):
     raise SystemExit("Expected Micro 4096 or fallback 3072 checkpoint")
 if cfg["hidden_size"] == 4096 and cfg.get("dense_prefix_layers", 0) != 1:
     raise SystemExit("Micro 4096 requires a converted dense-first checkpoint")
@@ -66,7 +66,7 @@ for split in ("train", "validation"):
         raise SystemExit(f"Tokenizer differs from {split} cache")
 PY
 save=(--save_strategy steps --save_steps 500)
-if [[ ${SHIYAN_MICRO_BENCH:-0} == 1 ]]; then
+if [[ ${WISPELL_MICRO_BENCH:-0} == 1 ]]; then
   [[ $4 != 20epochs && $4 -le 30 && -z ${MICRO_RESUME:-} ]] || exit 2
   save=(--save_strategy no)
   if [[ -n ${MICRO_BENCH_WARMUP:-} ]]; then
@@ -76,7 +76,7 @@ fi
 exec torchrun --standalone --nproc-per-node=4 --no-python bash -c '
   export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$HOME/.triton/cache}/micro-rank-$LOCAL_RANK"
   export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$HOME/.cache/torchinductor}/micro-rank-$LOCAL_RANK"
-  exec python -m shiyan.train "$@"
+  exec python -m wispell.train "$@"
 ' micro \
   --stage pretrain --train_file "$data/train" --validation_file "$data/validation" \
   --tokenizer_dir "$init" "${initial[@]}" --output_dir "$out" \
@@ -90,4 +90,4 @@ exec torchrun --standalone --nproc-per-node=4 --no-python bash -c '
   --eval_strategy steps --eval_steps 500 "${save[@]}" \
   --save_total_limit 2 --logging_first_step true --logging_steps "${MICRO_LOG_STEPS:-10}" \
   --include_num_input_tokens_seen true --disable_tqdm true --seed 44 \
-  --report_to "$SHIYAN_REPORT_TO" --run_name "${SHIYAN_RUN_NAME:-$(basename "$out")}"
+  --report_to "$WISPELL_REPORT_TO" --run_name "${WISPELL_RUN_NAME:-$(basename "$out")}"

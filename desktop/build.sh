@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 here="$PWD"
-app="$here/build/拾言实验室.app"
+app="$here/build/Wispell Lab.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources" "$here/build/module-cache"
 if [[ ! -x .venv/bin/python ]]; then
@@ -19,10 +19,10 @@ fi
 printf '%s' "$here/.venv/bin/python" > "$resources/python.txt"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 xcrun swiftc -swift-version 5 -O -module-cache-path "$here/build/module-cache" \
-    Sources/*.swift -o "$app/Contents/MacOS/ShiyanLab"
+    Sources/*.swift -o "$app/Contents/MacOS/WispellLab"
 cp Info.plist "$app/Contents/"
-cp runtime/worker.py ShiyanLab.icns "$resources/"
-mkdir -p "$resources/shiyan"
-cp ../model/shiyan/{__init__.py,agent.py,tokenizer.py,chat.py,sft_protocol.py,agent_chat_template.jinja} "$resources/shiyan/"
+cp runtime/worker.py WispellLab.icns "$resources/"
+mkdir -p "$resources/wispell"
+cp ../model/wispell/{__init__.py,agent.py,tokenizer.py,chat.py,sft_protocol.py,agent_chat_template.jinja} "$resources/wispell/"
 codesign --force --sign - "$app"
 printf '%s\n' "$app"

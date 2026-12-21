@@ -18,13 +18,13 @@ THREE_D_AVAILABLE = all(
 
 
 @unittest.skipUnless(THREE_D_AVAILABLE, "requires the three-d extra")
-class Shiyan3DTest(unittest.TestCase):
+class Wispell3DTest(unittest.TestCase):
     def test_color_queries_ignore_padded_views_and_support_text_only(self):
         from dataclasses import replace
 
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D, text_tokens
+        from wispell.three_d.model import ModelConfig, Wispell3D, text_tokens
 
         config = ModelConfig(
             image_size=16,
@@ -47,7 +47,7 @@ class Shiyan3DTest(unittest.TestCase):
         text = torch.ones(1, dtype=torch.bool)
         for patch_albedo, patch_side in ((False, 8), (True, 8), (True, 16)):
             with self.subTest(patch_albedo=patch_albedo, patch_side=patch_side):
-                model = Shiyan3D(
+                model = Wispell3D(
                     replace(
                         config,
                         material_query_patch_albedo=patch_albedo,
@@ -88,7 +88,7 @@ class Shiyan3DTest(unittest.TestCase):
 
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D, text_tokens
+        from wispell.three_d.model import ModelConfig, Wispell3D, text_tokens
 
         config = ModelConfig(
             image_size=16,
@@ -102,7 +102,7 @@ class Shiyan3DTest(unittest.TestCase):
             plane_size=8,
             plane_channels=4,
         )
-        base = Shiyan3D(config).eval()
+        base = Wispell3D(config).eval()
         images = torch.randn(1, 2, 3, 16, 16)
         present = torch.ones(1, 2, dtype=torch.bool)
         tokens = text_tokens("", config.text_bytes)[None]
@@ -119,7 +119,7 @@ class Shiyan3DTest(unittest.TestCase):
         }
         for name, settings in variants.items():
             with self.subTest(residual=name):
-                candidate = Shiyan3D(settings).eval().requires_grad_(False)
+                candidate = Wispell3D(settings).eval().requires_grad_(False)
                 residual = getattr(candidate, name).requires_grad_(True)
                 missing, unexpected = candidate.load_state_dict(
                     base.state_dict(), strict=False
@@ -145,7 +145,7 @@ class Shiyan3DTest(unittest.TestCase):
                 torch.testing.assert_close(
                     candidate.sdf(field, points), sdf, rtol=0, atol=0
                 )
-                restored = Shiyan3D(settings).eval()
+                restored = Wispell3D(settings).eval()
                 restored.load_state_dict(candidate.state_dict(), strict=True)
                 torch.testing.assert_close(
                     restored.material(field, points), predicted, rtol=0, atol=0
@@ -156,7 +156,7 @@ class Shiyan3DTest(unittest.TestCase):
         import torch
         import trimesh
 
-        from shiyan.three_d.export import rebake_glb_variants, write_glb
+        from wispell.three_d.export import rebake_glb_variants, write_glb
 
         class MaterialField:
             def material(self, _planes, points):
@@ -202,7 +202,7 @@ class Shiyan3DTest(unittest.TestCase):
         import numpy as np
         import trimesh
 
-        from shiyan.three_d.export import export_glb_variants
+        from wispell.three_d.export import export_glb_variants
 
         source = trimesh.creation.icosphere(subdivisions=0)
         self.assertTrue(source.is_watertight)
@@ -212,8 +212,8 @@ class Shiyan3DTest(unittest.TestCase):
             np.zeros((len(source.vertices), 2)),
         )
         with (
-            patch("shiyan.three_d.export.atlas_coordinates", return_value=atlas),
-            patch("shiyan.three_d.export.bake_glb_on_atlas") as bake,
+            patch("wispell.three_d.export.atlas_coordinates", return_value=atlas),
+            patch("wispell.three_d.export.bake_glb_on_atlas") as bake,
         ):
             with self.assertRaisesRegex(ValueError, "does not retain a closed GLB"):
                 export_glb_variants(None, None, source, (), require_closed_surface=True)
@@ -222,7 +222,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_learned_mesh_uses_decoder_detail_in_world_coordinates(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             sample_deformed_tetrahedra,
         )
@@ -246,8 +246,8 @@ class Shiyan3DTest(unittest.TestCase):
         import torch
         import trimesh
 
-        from shiyan.three_d.assets import weld_solid
-        from shiyan.three_d.mesh_head import TetrahedralMeshHead
+        from wispell.three_d.assets import weld_solid
+        from wispell.three_d.mesh_head import TetrahedralMeshHead
 
         axis = torch.linspace(-1, 1, 9)
         coordinates = torch.stack(torch.meshgrid(axis, axis, axis, indexing="ij"), -1)
@@ -263,7 +263,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_thin_axis_bounds_restore_world_coordinates_after_checkpoint_load(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             extract_learned_mesh,
             mesh_head_from_checkpoint,
@@ -301,7 +301,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_mesh_reload_preserves_the_saved_displacement_resolution(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -323,7 +323,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_mesh_surface_offset_uses_world_distance_in_compact_bounds(self):
         import torch
 
-        from shiyan.three_d.mesh_head import shift_mesh_surface
+        from wispell.three_d.mesh_head import shift_mesh_surface
 
         bounds = torch.tensor([[[-0.2, -0.9, -0.9], [0.2, 0.9, 0.9]]])
         x = torch.linspace(-0.2, 0.2, 21)
@@ -339,7 +339,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_learned_surface_offset_starts_with_identical_lattice(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -361,7 +361,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_offset_groups_keep_existing_surface_when_new_grid_is_zero(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -393,7 +393,7 @@ class Shiyan3DTest(unittest.TestCase):
         import torch
         from torch.nn import functional as F
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -416,7 +416,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_world_logit_residual_zero_initialization_and_checkpoint(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -441,7 +441,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_world_logit_surface_band_preserves_distant_field_values(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -472,7 +472,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_resampled_prefix_coverage_cycles_primary_views_and_angle_bands(self):
         import numpy as np
 
-        from shiyan.three_d.data import cover_view_prefixes
+        from wispell.three_d.data import cover_view_prefixes
 
         angles = np.arange(12) * 0.51
         elevations = np.linspace(-0.15, 0.52, len(angles))
@@ -511,7 +511,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_weld_preserves_tiny_faces_that_close_the_mesh(self):
         import trimesh
 
-        from shiyan.three_d.assets import weld_solid
+        from wispell.three_d.assets import weld_solid
 
         mesh = trimesh.Trimesh(
             vertices=[(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (0.5, 1e-10, 0)],
@@ -529,7 +529,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_mesh_metric_offset_ignores_logit_scale_for_same_plane(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             mesh_head_from_checkpoint,
         )
@@ -559,7 +559,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_canonical_mesh_uses_predicted_bounds_without_resampling_input(self):
         import torch
 
-        from shiyan.three_d.mesh_head import (
+        from wispell.three_d.mesh_head import (
             TetrahedralMeshHead,
             sample_deformed_tetrahedra,
         )
@@ -591,7 +591,7 @@ class Shiyan3DTest(unittest.TestCase):
         import torch
         from torch.nn import functional as F
 
-        from shiyan.three_d.export import extract_refined_marching_mesh
+        from wispell.three_d.export import extract_refined_marching_mesh
 
         shape = (13, 17, 21)
         axes = [torch.linspace(-1, 1, side) for side in shape]
@@ -618,7 +618,7 @@ class Shiyan3DTest(unittest.TestCase):
 
         import numpy as np
 
-        from shiyan.three_d.assets import stable_mesh_contains
+        from wispell.three_d.assets import stable_mesh_contains
 
         calls = []
 
@@ -646,9 +646,9 @@ class Shiyan3DTest(unittest.TestCase):
 
         import torch
 
-        from shiyan.three_d.camera import camera_targets, project_points
-        from shiyan.three_d.model import ModelConfig, Shiyan3D
-        from shiyan.three_d.train import batch_losses
+        from wispell.three_d.camera import camera_targets, project_points
+        from wispell.three_d.model import ModelConfig, Wispell3D
+        from wispell.three_d.train import batch_losses
 
         cameras = camera_targets(
             torch.tensor([[[0.0, 0.0, 2.7, 0.0, 0.0, 0.0]]]),
@@ -670,7 +670,7 @@ class Shiyan3DTest(unittest.TestCase):
             plane_channels=4,
             local_image_channels=4,
         )
-        model = Shiyan3D(config)
+        model = Wispell3D(config)
         batch = {
             "images": torch.randn(1, 1, 3, 16, 16),
             "image_present": torch.tensor([[True]]),
@@ -688,7 +688,7 @@ class Shiyan3DTest(unittest.TestCase):
         losses.mean().backward()
         self.assertGreater(model.pixel_encoder[0].weight.grad.abs().sum().item(), 0)
         self.assertGreater(model.camera_head[-1].weight.grad.abs().sum().item(), 0)
-        depth_model = Shiyan3D(replace(config, depth_conditioning=True))
+        depth_model = Wispell3D(replace(config, depth_conditioning=True))
         target_depth = torch.zeros(1, 1, 4, 4)
         target_depth[:, :, 1:3, 1:3] = 2.1
         batch["view_depths"] = target_depth
@@ -703,9 +703,9 @@ class Shiyan3DTest(unittest.TestCase):
     def test_image_grid_reaches_the_sdf_in_xyz_order_and_masks_missing_views(self):
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D
+        from wispell.three_d.model import ModelConfig, Wispell3D
 
-        model = Shiyan3D(
+        model = Wispell3D(
             ModelConfig(
                 image_size=16,
                 width=16,
@@ -732,9 +732,9 @@ class Shiyan3DTest(unittest.TestCase):
     def test_view_shape_token_is_supervised_without_changing_inference_output(self):
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D
+        from wispell.three_d.model import ModelConfig, Wispell3D
 
-        model = Shiyan3D(
+        model = Wispell3D(
             ModelConfig(
                 image_size=16,
                 width=16,
@@ -764,7 +764,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_silhouette_supervision_uses_the_matching_view_and_ignores_padding(self):
         import torch
 
-        from shiyan.three_d.train import ray_silhouette_loss
+        from wispell.three_d.train import ray_silhouette_loss
 
         foreground = torch.tensor([[[True, False], [False, True]]])
         present = torch.tensor([[True, False]])
@@ -783,7 +783,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_anchor_occupancy_prefers_different_shapes_at_the_same_coordinates(self):
         import torch
 
-        from shiyan.three_d.train import anchor_occupancy_loss, shape_contrast_loss
+        from wispell.three_d.train import anchor_occupancy_loss, shape_contrast_loss
 
         occupied = torch.tensor([[True, False, False], [False, True, False]])
         correct = torch.where(occupied, -0.12, 0.12)
@@ -806,9 +806,9 @@ class Shiyan3DTest(unittest.TestCase):
     def test_resize_convolution_preserves_a_spatially_constant_feature(self):
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D
+        from wispell.three_d.model import ModelConfig, Wispell3D
 
-        model = Shiyan3D(
+        model = Wispell3D(
             ModelConfig(
                 width=16,
                 heads=4,
@@ -830,7 +830,7 @@ class Shiyan3DTest(unittest.TestCase):
     def test_surface_supervision_prefers_the_correct_signed_surface(self):
         import torch
 
-        from shiyan.three_d.train import balanced_side_mean, batch_losses
+        from wispell.three_d.train import balanced_side_mean, batch_losses
 
         class SphereField:
             def __init__(self, radius):
@@ -871,8 +871,8 @@ class Shiyan3DTest(unittest.TestCase):
         import torch
         from PIL import Image
 
-        from shiyan.three_d.camera import image_viewport
-        from shiyan.three_d.data import fit_image, image_tensor, read_image
+        from wispell.three_d.camera import image_viewport
+        from wispell.three_d.data import fit_image, image_tensor, read_image
 
         source = Image.new("RGB", (32, 16), "red")
         fitting = np.asarray(fit_image(source, 64))
@@ -890,9 +890,9 @@ class Shiyan3DTest(unittest.TestCase):
     def test_shared_architecture_accepts_padded_condition_tokens(self):
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D, text_tokens
+        from wispell.three_d.model import ModelConfig, Wispell3D, text_tokens
 
-        model = Shiyan3D(
+        model = Wispell3D(
             ModelConfig(
                 image_size=16,
                 width=16,
@@ -937,8 +937,8 @@ class Shiyan3DTest(unittest.TestCase):
     def test_conditioning_modes_receive_gradients_and_mask_unused_inputs(self):
         import torch
 
-        from shiyan.three_d.model import ModelConfig, Shiyan3D, text_tokens
-        from shiyan.three_d.train import batch_losses
+        from wispell.three_d.model import ModelConfig, Wispell3D, text_tokens
+        from wispell.three_d.train import batch_losses
 
         torch.manual_seed(4)
         config = ModelConfig(
@@ -954,7 +954,7 @@ class Shiyan3DTest(unittest.TestCase):
             plane_size=8,
             plane_channels=4,
         )
-        model = Shiyan3D(config)
+        model = Wispell3D(config)
         batch = {
             "images": torch.randn(3, 2, 3, 16, 16),
             "image_present": torch.tensor(
@@ -974,7 +974,7 @@ class Shiyan3DTest(unittest.TestCase):
             "material": torch.rand(3, 12, 7),
         }
         with patch(
-            "shiyan.three_d.model.F.interpolate",
+            "wispell.three_d.model.F.interpolate",
             side_effect=AssertionError("learned triplanes must skip fixed resizing"),
         ):
             losses, _, _ = batch_losses(
@@ -1023,8 +1023,8 @@ class Shiyan3DTest(unittest.TestCase):
 
         import torch
 
-        from shiyan.three_d.checkpoint import load_checkpoint, save_checkpoint
-        from shiyan.three_d.model import ModelConfig, Shiyan3D
+        from wispell.three_d.checkpoint import load_checkpoint, save_checkpoint
+        from wispell.three_d.model import ModelConfig, Wispell3D
 
         config = ModelConfig(
             image_size=16,
@@ -1042,7 +1042,7 @@ class Shiyan3DTest(unittest.TestCase):
         )
         old_config = asdict(config)
         del old_config["plane_upsampling"]
-        original = Shiyan3D(config).eval()
+        original = Wispell3D(config).eval()
         sample = (
             torch.randn(1, 1, 3, 16, 16),
             torch.ones(1, 1, dtype=torch.bool),
@@ -1057,7 +1057,7 @@ class Shiyan3DTest(unittest.TestCase):
             )
             loaded = load_checkpoint(path)
             self.assertEqual(loaded["config"]["plane_upsampling"], "bilinear")
-            restored = Shiyan3D(ModelConfig(**loaded["config"])).eval()
+            restored = Wispell3D(ModelConfig(**loaded["config"])).eval()
             restored.load_state_dict(loaded["model"], strict=True)
             torch.testing.assert_close(
                 restored.encode(*sample), original.encode(*sample)
@@ -1070,8 +1070,8 @@ class Shiyan3DTest(unittest.TestCase):
         import numpy as np
         import torch
 
-        from shiyan.three_d.data import TrainingDataset, make_demo, prepare_dataset
-        from shiyan.three_d.model import ModelConfig
+        from wispell.three_d.data import TrainingDataset, make_demo, prepare_dataset
+        from wispell.three_d.model import ModelConfig
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1130,8 +1130,8 @@ class Shiyan3DTest(unittest.TestCase):
         import torch
         import trimesh
 
-        from shiyan.three_d.assets import Asset, TRANSMISSION, read_glb
-        from shiyan.three_d.export import export_asset
+        from wispell.three_d.assets import Asset, TRANSMISSION, read_glb
+        from wispell.three_d.export import export_asset
 
         class Sphere:
             @staticmethod

@@ -117,7 +117,7 @@ def prepare_source(raw_files, language, file_handles, targets, measure, seen):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Prepare a bilingual Shiyan pretraining pilot from fixed shards.")
+    parser = argparse.ArgumentParser(description="Prepare a bilingual Wispell pretraining pilot from fixed shards.")
     parser.add_argument("--raw-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--tokenizer", type=Path)
@@ -133,7 +133,7 @@ def main():
     if args.tokenizer:
         from transformers import AutoTokenizer
 
-        from shiyan.tokenizer import encode_text
+        from wispell.tokenizer import encode_text
 
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
 
@@ -141,7 +141,7 @@ def main():
             return len(encode_text(tokenizer, text))
 
         budget = args.train_tokens if args.train_tokens is not None else 30_000_000
-        unit = "shiyan_tokens"
+        unit = "wispell_tokens"
     else:
         def measure(text):
             return len(text.encode("utf-8"))

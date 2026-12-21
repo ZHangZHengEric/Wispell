@@ -13,8 +13,8 @@ import numpy as np
 import pyarrow as pa
 from transformers import AutoTokenizer
 
-from shiyan.sft import sft_example
-from shiyan.sft_cache import cache_identity
+from wispell.sft import sft_example
+from wispell.sft_cache import cache_identity
 
 SCHEMA = pa.schema([("input_ids", pa.list_(pa.int32())), ("attention_mask", pa.list_(pa.int8())),
                     ("labels", pa.list_(pa.int32()))])

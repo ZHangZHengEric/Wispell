@@ -7,8 +7,8 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-from shiyan.agent import assistant_efforts, training_effort
-from shiyan.data import sft_example
+from wispell.agent import assistant_efforts, training_effort
+from wispell.data import sft_example
 
 
 def expected_target(row, effort, tokenizer=None):

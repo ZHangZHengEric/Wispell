@@ -1,4 +1,4 @@
-# 拾言 Agent SFT 的工具格式
+# Wispell Agent SFT 的工具格式
 
 训练入口使用 `--sft_format agent`，分别读取通过校验的 `train/` 和 `validation/`。原始 JSONL 分片用于追溯。每条训练记录有顶层 `messages` 和 `tools`。无工具问答使用空列表。工具定义、调用以及工具回包在同一条记录里。
 
@@ -36,7 +36,7 @@ python -m scripts.corpus.check_agent_previews "$READY_POOL/audit/previews.jsonl.
 
 ## 直接使用 token 缓存
 
-主池的训练和验证入口为 `/gfs/zhangzheng/shiyan/sft-tokens-20gb-20261129/train/` 和同级的 `validation/`，使用 `--stage sft --sft_format agent`。缓存已包含 90 场训练和 10 场验证用的拾言身份对话。每行 Arrow 保留整场会话的 `input_ids`、`attention_mask` 和 `labels`。训练入口按设定的上下文长度选择可完整容纳的会话，直接读取缓存。分词器、模板或编码规则与缓存记录不同会触发错误。
+主池的训练和验证入口为 `/gfs/zhangzheng/wispell/sft-tokens-20gb-20261129/train/` 和同级的 `validation/`，使用 `--stage sft --sft_format agent`。缓存已包含 90 场训练和 10 场验证用的Wispell身份对话。每行 Arrow 保留整场会话的 `input_ids`、`attention_mask` 和 `labels`。训练入口按设定的上下文长度选择可完整容纳的会话，直接读取缓存。分词器、模板或编码规则与缓存记录不同会触发错误。
 
 重建时，从仓库根目录运行以下命令。`$READY_POOL` 需要包含训练、验证 JSONL 分片和已验收的 `audit/receipt.json`。
 

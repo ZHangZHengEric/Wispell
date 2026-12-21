@@ -16,8 +16,8 @@ from transformers import AutoTokenizer
 
 from scripts.corpus import cache_agent_sft
 from scripts.corpus.check_agent_previews import expected_target
-from shiyan.data import build_dataset
-from shiyan.sft_cache import cache_identity
+from wispell.data import build_dataset
+from wispell.sft_cache import cache_identity
 
 
 def direct_variant(row):

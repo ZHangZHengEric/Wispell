@@ -87,7 +87,7 @@
       "off": 32
     },
     {
-      "file": "shiyan/identity.jsonl",
+      "file": "wispell/identity.jsonl",
       "split": "validation",
       "reviewed": 2,
       "fits_context": 2,
@@ -173,7 +173,7 @@
       "off": 32
     },
     {
-      "file": "shiyan/identity.jsonl",
+      "file": "wispell/identity.jsonl",
       "split": "train",
       "reviewed": 10,
       "fits_context": 10,

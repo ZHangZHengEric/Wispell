@@ -5,8 +5,8 @@ from pathlib import Path
 from copy import copy
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
-from shiyan.data import PackedTokenDataset
-from shiyan.moe import register_moe, Qwen3MLP
+from wispell.data import PackedTokenDataset
+from wispell.moe import register_moe, Qwen3MLP
 
 
 @torch.no_grad()

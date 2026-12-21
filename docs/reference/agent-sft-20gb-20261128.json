@@ -1,6 +1,6 @@
 {
-  "raw_path": "/gfs/zhangzheng/shiyan/sft-raw-20gb-20261128",
-  "ready_path": "/gfs/zhangzheng/shiyan/sft-ready-20gb-20261128",
+  "raw_path": "/gfs/zhangzheng/wispell/sft-raw-20gb-20261128",
+  "ready_path": "/gfs/zhangzheng/wispell/sft-ready-20gb-20261128",
   "raw_language": {
     "zh": {
       "bytes": 7000018991,

@@ -5,7 +5,7 @@ import torch
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA test")
 class RowTest(unittest.TestCase):
     def test_gradient(self):
-        from shiyan.row_ce import row_ce
+        from wispell.row_ce import row_ce
         from transformers.loss.loss_utils import ForCausalLMLoss
 
         torch.manual_seed(44)

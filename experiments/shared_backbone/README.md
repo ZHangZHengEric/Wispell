@@ -1,4 +1,4 @@
-# 拾言 44.6M 共享预训练底座：结构设计草案
+# Wispell 44.6M 共享预训练底座：结构设计草案
 
 同一份因果语言模型做预训练，得到一个 checkpoint，再分出两个后训练版本。chat/agent 版学习对话、工具选择和参数填充；纯抽取版学习按 schema 更新完整快照。两者都要从长前缀中选对证据，再生成受约束的输出。这里优先讨论可能同时帮助两者的结构。下列数值来自参数形状和缓存公式，质量收益均为待验证假设。
 
@@ -56,7 +56,7 @@ SwiGLU 的三张投影矩阵每层共用 `3 × 512 × FFN宽度` 个参数。三
 
 ## 更大幅度的改动：让一部分网络按块工作
 
-前面的方案都在逐 token 的 12 层主干内调配参数。另一条路线是改变计算频率：保留逐 token 路径，把中间 4 层放到一条更短的因果序列上。Hourglass 研究过自回归模型中的降采样与上采样；MEGABYTE 研究过块内与块间分工。下面是针对拾言的候选设计，沿用现有 BPE，块长 16 是待验证的起点。[Hourglass](https://arxiv.org/abs/2110.13711) · [MEGABYTE](https://papers.neurips.cc/paper_files/paper/2023/hash/f8f78f8043f35890181a824e53a57134-Abstract-Conference.html)
+前面的方案都在逐 token 的 12 层主干内调配参数。另一条路线是改变计算频率：保留逐 token 路径，把中间 4 层放到一条更短的因果序列上。Hourglass 研究过自回归模型中的降采样与上采样；MEGABYTE 研究过块内与块间分工。下面是针对Wispell的候选设计，沿用现有 BPE，块长 16 是待验证的起点。[Hourglass](https://arxiv.org/abs/2110.13711) · [MEGABYTE](https://papers.neurips.cc/paper_files/paper/2023/hash/f8f78f8043f35890181a824e53a57134-Abstract-Conference.html)
 
 | 路径 | 层数 | 输入与可见范围 |
 | --- | ---: | --- |

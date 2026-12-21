@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-exec python -m shiyan.tokenizer "$@"
+exec python -m wispell.tokenizer "$@"

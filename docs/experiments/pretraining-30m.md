@@ -79,7 +79,7 @@ SHA
 ```bash
 set -euo pipefail
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=3,6 NPROC_PER_NODE=2
-export NCCL_P2P_DISABLE=1 HF_HUB_OFFLINE=1 SHIYAN_REPORT_TO=none
+export NCCL_P2P_DISABLE=1 HF_HUB_OFFLINE=1 WISPELL_REPORT_TO=none
 export HF_DATASETS_CACHE="$PWD/runs/cache/datasets"
 export TORCHINDUCTOR_CACHE_DIR="$PWD/runs/cache/inductor"
 DATA=runs/pretrain-v1-30m

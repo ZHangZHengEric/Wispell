@@ -4,10 +4,10 @@ base=$(cd "$(dirname "$0")/../.." && pwd)
 data=${PACKED:?Set PACKED to the pretraining cache root}
 export PYTHONPATH="$base/model:${PYTHONPATH:-}" MICRO_ROW_CE=0
 export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0,3,4,7
-run_name=shiyan-4L-random-4096-dense1-q32
+run_name=wispell-4L-random-4096-dense1-q32
 batch=6 accum=5 lr=0.0002 seed=44
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export HOLDOUT="$base/configs/shiyan-micro-4l-reserve.json"
+export HOLDOUT="$base/configs/wispell-micro-4l-reserve.json"
 case ${1:-} in
   100B) budget=(--max_steps 101726 --eval_steps 500 --save_steps 500) ;;
   20epochs) budget=(--num_train_epochs 20 --eval_steps 64 --save_steps 256) ;;
@@ -15,12 +15,12 @@ case ${1:-} in
     test -s init/expansion.json
     python -c 'import json; assert json.load(open("init/expansion.json"))["source"] == "checkpoint-89500" and json.load(open("init/config.json"))["num_hidden_layers"] == 12'
     budget=(--max_steps 12226 --eval_steps 500 --save_steps 500)
-    run_name=flux-micro-12L-q32-grow89500-8k-983k-1221
+    run_name=wispell-micro-12L-q32-grow89500-8k-983k-1221
     batch=3 accum=10 lr=0.00005 seed=45
     ;;
   *) echo 'Choose 100B, 20epochs or grow89500'  >&2; exit 2 ;;
 esac
-export SHIYAN_RUN_NAME=${SHIYAN_RUN_NAME:-$run_name}
+export WISPELL_RUN_NAME=${WISPELL_RUN_NAME:-$run_name}
 test -s init.ready
 test ! -e formal.pid
 test ! -e formal-out
@@ -28,7 +28,7 @@ python - <<'PY'
 import os,subprocess,torch
 from types import SimpleNamespace
 from pathlib import Path
-from shiyan.holdout import split_blocks, PackedTokenDataset
+from wispell.holdout import split_blocks, PackedTokenDataset
 ds=PackedTokenDataset(Path(os.environ['PACKED'])/'train',SimpleNamespace(name_or_path='init'),8192)
 train,val=split_blocks(ds,os.environ['HOLDOUT'])
 assert len(train)+len(val)==len(ds) and set(train.remap.values()).isdisjoint(val.indices)
@@ -45,7 +45,7 @@ echo $$ > formal.pid
 exec torchrun --standalone --nproc-per-node=4 --no-python bash -c '
  export TRITON_CACHE_DIR="$1/triton/micro-rank-$LOCAL_RANK" TORCHINDUCTOR_CACHE_DIR="$1/inductor/micro-rank-$LOCAL_RANK"
  shift
- exec python -u -m shiyan.train "$@"' micro "$PWD" \
+ exec python -u -m wispell.train "$@"' micro "$PWD" \
  --stage pretrain --mix_holdout_file "$HOLDOUT" --train_file "$data/train" --validation_file "$data/validation" \
  --tokenizer_dir "$PWD/init" --init_from "$PWD/init" --output_dir "$PWD/formal-out" \
  --deepspeed "$base/configs/zero3-micro.json" --bf16 true --optim adamw_torch_fused \
@@ -56,4 +56,4 @@ exec torchrun --standalone --nproc-per-node=4 --no-python bash -c '
  --eval_strategy steps --eval_on_start true \
  --save_strategy steps --save_total_limit 4 \
  --logging_nan_inf_filter false --logging_first_step true --logging_steps 1 --include_num_input_tokens_seen true --disable_tqdm true \
- --seed "$seed" --report_to none --run_name "$SHIYAN_RUN_NAME"
+ --seed "$seed" --report_to none --run_name "$WISPELL_RUN_NAME"

@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
 
-from shiyan.moe import register_moe
+from wispell.moe import register_moe
 
 # Zero-based. Local blocks copy local experts, full blocks copy full experts.
 SOURCE = (0, 1, 2, 3, 2, 1, 2, 3, 2, 1, 2, 3)

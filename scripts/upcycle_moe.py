@@ -1,4 +1,4 @@
-"""Convert a local dense Shiyan checkpoint to a sparse checkpoint."""
+"""Convert a local dense Wispell checkpoint to a sparse checkpoint."""
 
 import argparse
 from pathlib import Path
@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from shiyan.moe import upcycle_dense
+from wispell.moe import upcycle_dense
 
 
 def main():

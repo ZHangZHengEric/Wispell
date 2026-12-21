@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 import orjson
 
 from scripts.corpus.curate_agent_sft import partition
-from shiyan.agent_tools import validate_tool_calls
+from wispell.agent_tools import validate_tool_calls
 
 
 def inspect(job):

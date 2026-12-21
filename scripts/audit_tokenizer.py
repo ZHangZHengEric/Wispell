@@ -7,8 +7,8 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-from shiyan.data import sft_example
-from shiyan.tokenizer import TOKENIZER_SPECIAL_TOKENS, encode_text
+from wispell.data import sft_example
+from wispell.tokenizer import TOKENIZER_SPECIAL_TOKENS, encode_text
 
 
 def require(condition, message):
@@ -35,7 +35,7 @@ def audit_invariants(tokenizer):
     scalars = random.Random(44).sample(range(0x110000), 4096)
     unicode_probe = "".join(chr(code) for code in scalars if not 0xD800 <= code <= 0xDFFF)
     probes = [
-        "  拾言，中文「括号」与标点。\t第二行\r\n 独立换行  ",
+        "  Wispell，中文「括号」与标点。\t第二行\r\n 独立换行  ",
         '混排 ABC-00017，金额￥0012.50，日期 2026-11-27，科学计数法 -1.5e+04。',
         '繁體中文、𠮷野、全形１２３４５、温度 −5℃、μm 和 5×10³。',
         'Café | Cafe\u0301 | A\u00a0B | 👩🏽\u200d💻 | テスト | 한글',
@@ -79,7 +79,7 @@ def evaluate(path, tokenizer, reference):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Audit a trained Shiyan tokenizer on multilingual held-out text.")
+    parser = argparse.ArgumentParser(description="Audit a trained Wispell tokenizer on multilingual held-out text.")
     parser.add_argument("--tokenizer", type=Path, required=True)
     parser.add_argument("--reference-tokenizer", type=Path, required=True)
     parser.add_argument("--eval-input", type=Path, nargs="+", required=True)

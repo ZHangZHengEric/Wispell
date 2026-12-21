@@ -7,7 +7,7 @@
   "gradient_clipping": "auto",
   "zero_optimization": {
     "stage": 3,
-    "leaf_module": {"classes": ["shiyan.moe.RoutedMLP"]},
+    "leaf_module": {"classes": ["wispell.moe.RoutedMLP"]},
     "overlap_comm": true,
     "contiguous_gradients": true,
     "reduce_bucket_size": 25000000,

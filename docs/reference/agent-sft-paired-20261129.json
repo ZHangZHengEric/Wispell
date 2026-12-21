@@ -1,7 +1,7 @@
 {
-  "base_ready": "/gfs/zhangzheng/shiyan/sft-ready-20gb-20261129",
-  "base_cache": "/gfs/zhangzheng/shiyan/sft-tokens-20gb-20261129",
-  "output": "/gfs/zhangzheng/shiyan/sft-paired-20261129",
+  "base_ready": "/gfs/zhangzheng/wispell/sft-ready-20gb-20261129",
+  "base_cache": "/gfs/zhangzheng/wispell/sft-tokens-20gb-20261129",
+  "output": "/gfs/zhangzheng/wispell/sft-paired-20261129",
   "original": {
     "train": {
       "en": {

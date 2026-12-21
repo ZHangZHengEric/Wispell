@@ -1,4 +1,4 @@
-"""Build a grouped train/validation view of the verified Shiyan Agent SFT pool."""
+"""Build a grouped train/validation view of the verified Wispell Agent SFT pool."""
 import argparse
 import hashlib
 import re
@@ -155,7 +155,7 @@ def main():
     with TemporaryDirectory(dir=args.output.parent, prefix=".agent-curation-") as tmp:
         stage = Path(tmp) / "pool"
         jobs = [(args.pool, stage, src, None) for src in v1["sources"]]
-        jobs.append((args.pool, stage, {"output": "shiyan/identity.jsonl"}, args.identity))
+        jobs.append((args.pool, stage, {"output": "wispell/identity.jsonl"}, args.identity))
         with ProcessPoolExecutor(args.workers) as executor:
             reports = list(executor.map(process, jobs))
         totals = {key: sum((Counter(r[key]) for r in reports), Counter()) for key in ("counts", "rejected", "languages")}

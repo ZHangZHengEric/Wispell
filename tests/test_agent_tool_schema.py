@@ -3,7 +3,7 @@ import json
 import unittest
 
 from scripts.corpus.prepare_raw_agent_shards import normalize
-from shiyan.agent_tools import validate_tool_calls
+from wispell.agent_tools import validate_tool_calls
 
 
 class ToolSchemaTest(unittest.TestCase):

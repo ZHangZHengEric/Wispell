@@ -1,6 +1,6 @@
 # 中英文 Agent 和无工具问答训练池 v2.3
 
-训练机 `rcrai-4090` 将这次语料制备结果保存在 `/gfs/zhangzheng/shiyan/cache/sft/history/agent-sft-v2.3/`。当时的训练入口使用该目录下的 `train/` 与 `validation/`，参数为 `--sft_format agent`。同一个模板支持工具调用和普通对话。准备阶段保留完整上下文。256K 在此处按 262,144 token 计量。当前训练入口见 [Agent SFT 训练与验收](agent-sft-training.md)。
+训练机 `rcrai-4090` 将这次语料制备结果保存在 `/gfs/zhangzheng/wispell/cache/sft/history/agent-sft-v2.3/`。当时的训练入口使用该目录下的 `train/` 与 `validation/`，参数为 `--sft_format agent`。同一个模板支持工具调用和普通对话。准备阶段保留完整上下文。256K 在此处按 262,144 token 计量。当前训练入口见 [Agent SFT 训练与验收](agent-sft-training.md)。
 
 ## 当前库存
 
@@ -17,7 +17,7 @@
 
 ToolACE 有 127 场使用源对话中已经完成的前缀。Deepexi 单独提供 1,235 条训练和 16 条验证，用于只监督选函数和填参数。[函数选择回执](../reference/agent-sft-zh-selection.json)
 
-全部 10 个新增 JSONL 分片均按 GFS 最终哈希，用拾言 tokenizer 逐行检查过 assistant 目标，包括选函数分片在内共 **34,848 条**。最长 34,975 token，全部低于 262,144 token。这个范围是新数据的实测长度，长窗口训练能力还需训练后验证。[分片长度与目标标签](../reference/agent-sft-v23-labels.json)
+全部 10 个新增 JSONL 分片均按 GFS 最终哈希，用Wispell tokenizer 逐行检查过 assistant 目标，包括选函数分片在内共 **34,848 条**。最长 34,975 token，全部低于 262,144 token。这个范围是新数据的实测长度，长窗口训练能力还需训练后验证。[分片长度与目标标签](../reference/agent-sft-v23-labels.json)
 
 全库逐行回读的 22 个主池分片中，**222,689 场完全无工具**（含中文 103,054 场）；800,708 场有实际调用和回包；另有 45,391 场声明了工具但当次没有调用。共核对 2,303,990 个调用及回包，训练与验证的规范化首问交集为 0。公开测试集未加入增量；近似改写和不同任务间的语义重叠仍可能存在。[全量质量回执](../reference/agent-sft-v23-audit.json)
 
@@ -36,7 +36,7 @@ ToolACE 有 127 场使用源对话中已经完成的前缀。Deepexi 单独提�
 ## 复现与读取
 
 ```bash
-ROOT=/gfs/zhangzheng/shiyan
+ROOT=/gfs/zhangzheng/wispell
 python scripts/corpus/prepare_hf_agent_qa.py "$ROOT/agent-sft-v2.2" "$ROOT/agent-sft-hf-input-v1" \
   docs/agent-sft-hf-sources.json "$ROOT/agent-sft-v2.3-rebuilt"
 python scripts/corpus/prepare_zh_call_selection.py "$ROOT/agent-sft-hf-input-v1/Deepexi" \

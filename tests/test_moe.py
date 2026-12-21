@@ -1,13 +1,15 @@
+import json
+from pathlib import Path
 import tempfile
 import unittest
 
 import torch
 from transformers import AutoModelForCausalLM, Qwen3Config, Qwen3ForCausalLM
 
-from shiyan.moe import ShiyanMoeConfig, register_moe, upcycle_dense
+from wispell.moe import WispellMoeConfig, register_moe, upcycle_dense
 
 
-class ShiyanMoeTest(unittest.TestCase):
+class WispellMoeTest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(9)
         config = Qwen3Config(
@@ -20,6 +22,21 @@ class ShiyanMoeTest(unittest.TestCase):
         self.dense = Qwen3ForCausalLM(config).eval()
         self.moe = upcycle_dense(self.dense, num_experts=4).eval()
         self.ids = torch.randint(0, config.vocab_size, (2, 16))
+
+    def test_legacy_auto_load_and_resave(self):
+        register_moe()
+        with tempfile.TemporaryDirectory() as folder:
+            self.moe.save_pretrained(folder)
+            path = Path(folder) / "config.json"
+            cfg = json.loads(path.read_text())
+            cfg.update(model_type="shiyan_moe", architectures=["ShiyanMoeForCausalLM"])
+            path.write_text(json.dumps(cfg))
+            loaded = AutoModelForCausalLM.from_pretrained(folder).eval()
+            torch.testing.assert_close(loaded(self.ids).logits, self.moe(self.ids).logits)
+            loaded.save_pretrained(folder)
+            saved = json.loads(path.read_text())
+            self.assertEqual(saved["model_type"], "wispell_moe")
+            self.assertEqual(saved["architectures"], ["WispellMoeForCausalLM"])
 
     def test_upcycling_preserves_logits_loss_and_cache(self):
         with torch.no_grad():
@@ -77,7 +94,7 @@ class ShiyanMoeTest(unittest.TestCase):
             logits = model(self.ids).logits
             model.save_pretrained(folder)
             loaded = AutoModelForCausalLM.from_pretrained(folder).eval()
-            self.assertIsInstance(loaded.config, ShiyanMoeConfig)
+            self.assertIsInstance(loaded.config, WispellMoeConfig)
             self.assertEqual(loaded.parameter_counts(), model.parameter_counts())
             self.assertIs(loaded.lm_head.weight, loaded.model.embed_tokens.weight)
             torch.testing.assert_close(loaded.model.layers[0].mlp.expert_bias_steps, before)

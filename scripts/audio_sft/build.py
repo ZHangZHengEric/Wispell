@@ -1,4 +1,4 @@
-"""Build Shiyan audio conversations from the verified first wave of downloads."""
+"""Build Wispell audio conversations from the verified first wave of downloads."""
 import argparse
 import hashlib
 import io
@@ -14,8 +14,8 @@ import soundfile as sf
 import soxr
 from transformers import AutoTokenizer
 
-from shiyan.audio_sft import RATE, conversation, encode_audio, load_audio_example
-from shiyan.sft import SessionTooLong
+from wispell.audio_sft import RATE, conversation, encode_audio, load_audio_example
+from wispell.sft import SessionTooLong
 
 WEIGHTS = {"Muse": .30, "udio_dataset": .10, "MusicBench": .30, "clotho": .20, "sfx-kit": .10}
 TASKS = dict(zip(WEIGHTS, ["song_zh", "song_en", "instrumental", "environment", "effect"]))

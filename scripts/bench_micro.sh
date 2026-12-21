@@ -4,8 +4,8 @@ set -eu
 if [[ -f ./env.sh ]]; then source ./env.sh; fi
 data=${PACKED:-${data:?set PACKED to the token cache}}
 init=${INIT:-$PWD/init}
-export SHIYAN_REPORT_TO=none PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export MICRO_LOG_STEPS=1 SHIYAN_MICRO_BENCH=1
+export WISPELL_REPORT_TO=none PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export MICRO_LOG_STEPS=1 WISPELL_MICRO_BENCH=1
 for trial in "$@"; do
   IFS=- read -r stage batch recompute name <<< "$trial"
   test ! -e "$trial.log"

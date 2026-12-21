@@ -44,7 +44,7 @@ struct Workbench: View {
             HStack(spacing: 8) {
                 Mark().frame(width: 36, height: 36)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("拾言").font(.system(size: 21, weight: .semibold))
+                    Text("Wispell").font(.system(size: 21, weight: .semibold))
                     Text("模型实验室").font(.caption).foregroundStyle(.white.opacity(0.65))
                 }
             }.padding(.bottom, 34)
@@ -79,7 +79,7 @@ struct Workbench: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text(lab.hasModel ? lab.name : "尚未加载模型").font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(Color.pear)
-                Text("Shiyan 1").font(.system(size: 39, weight: .medium, design: .serif))
+                Text("Wispell 1").font(.system(size: 39, weight: .medium, design: .serif))
                 HStack(spacing: 12) {
                     if let layers = lab.info.layers, let context = lab.info.context {
                         Text("\(layers) 层   ·   \(context.formatted()) 上下文")

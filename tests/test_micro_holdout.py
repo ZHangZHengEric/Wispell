@@ -3,8 +3,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from shiyan.data import PackedTokenDataset
-from shiyan.holdout import split_blocks
+from wispell.data import PackedTokenDataset
+from wispell.holdout import split_blocks
 
 
 class TinyCache(PackedTokenDataset):

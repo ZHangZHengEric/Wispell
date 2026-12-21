@@ -1,5 +1,5 @@
 {
-  "root": "/gfs/zhangzheng/shiyan/agent-sft-candidates-20261128",
+  "root": "/gfs/zhangzheng/wispell/agent-sft-candidates-20261128",
   "hash_verified_files": 279,
   "repositories": {
     "dengxiaodi/deepseek-v4.1-flash-distill-zh-2k": {

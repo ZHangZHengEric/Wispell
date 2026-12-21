@@ -5,7 +5,7 @@ exec 9>pipeline.lock
 flock -n 9
 export PYTHONPATH="$PWD/model:$PWD/deps${PYTHONPATH:+:$PYTHONPATH}"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
-: "${TOKENIZER:?Set TOKENIZER to a local Shiyan tokenizer folder}"
+: "${TOKENIZER:?Set TOKENIZER to a local Wispell tokenizer folder}"
 test ! -e mixed-v1
 echo "Waiting for existing downloads, then verifying the manifest"
 flock download.lock python3 -u scripts/audio_sft/download.py

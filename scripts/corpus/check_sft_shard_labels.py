@@ -10,8 +10,8 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-from shiyan.agent import training_effort
-from shiyan.data import sft_example
+from wispell.agent import training_effort
+from wispell.data import sft_example
 from scripts.corpus.check_agent_previews import expected_target
 
 

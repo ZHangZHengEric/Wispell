@@ -11,7 +11,7 @@ import urllib.request
 def http_runner(base_url):
     def run(prompt, count):
         payload = {
-            "model": "shiyan", "prompt": prompt, "max_tokens": count, "temperature": 0,
+            "model": "wispell", "prompt": prompt, "max_tokens": count, "temperature": 0,
             "ignore_eos": True, "stream": True, "return_token_ids": True,
         }
         request = urllib.request.Request(

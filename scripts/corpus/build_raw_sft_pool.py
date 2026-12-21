@@ -262,7 +262,7 @@ def build_stage(base, stage, target_bytes):
 
 
 if __name__ == "__main__":
-    base = Path("/gfs/zhangzheng/shiyan/official-sft-20261128")
+    base = Path("/gfs/zhangzheng/wispell/official-sft-20261128")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-dir", type=Path, default=base)
     parser.add_argument(

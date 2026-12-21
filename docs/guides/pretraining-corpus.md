@@ -2,7 +2,7 @@
 
 双卡试跑使用的环境、注意力后端与测量条件见 [30M token 复现实验](../experiments/pretraining-30m.md)。
 
-正式预训练读取 `/gfs/zhangzheng/shiyan/prepared/pretrain` 下的 `train` 和 `validation`。历史分片统计为 **102.29 GB**（中文 45.40、英文 47.05、日/韩/西/法/德/俄/阿语 9.84 GB）。[分片缓存脚本](../../scripts/corpus/cache_pretrain_shards.py)保留文档 ID、正文指纹和逐篇 token。[主语料索引脚本](../../scripts/corpus/index_pretrain_shards.py)跨分片精确去重，并保护固定验证样本。[语料制备脚本](../../scripts/corpus/prepare_indexed_pretrain.py)从索引选取语料，排查训练正文与抽样验证集的近重复，再写入连续 token 流。
+正式预训练读取 `/gfs/zhangzheng/wispell/prepared/pretrain` 下的 `train` 和 `validation`。历史分片统计为 **102.29 GB**（中文 45.40、英文 47.05、日/韩/西/法/德/俄/阿语 9.84 GB）。[分片缓存脚本](../../scripts/corpus/cache_pretrain_shards.py)保留文档 ID、正文指纹和逐篇 token。[主语料索引脚本](../../scripts/corpus/index_pretrain_shards.py)跨分片精确去重，并保护固定验证样本。[语料制备脚本](../../scripts/corpus/prepare_indexed_pretrain.py)从索引选取语料，排查训练正文与抽样验证集的近重复，再写入连续 token 流。
 
 | 阶段 | 每卡 microbatch | 累积步数 | 每次完整更新 |
 | --- | ---: | ---: | ---: |
@@ -17,7 +17,7 @@
 
 [下载脚本](../../scripts/corpus/download_pretrain_sources.py)接受主语料和补充清单。[补充缓存脚本](../../scripts/corpus/cache_pretrain_supplements.py)处理 Parquet 和中文行业 JSONL。MDN 与 Stack-Edu 分别使用 [MDN 下载](../../scripts/corpus/download_mdn.sh)、[MDN 教学代码](../../scripts/corpus/prepare_mdn_code.py)和 [Stack-Edu 抽样](../../scripts/corpus/prepare_stack_edu.py)。
 
-[MiniMind-3](https://huggingface.co/datasets/jingyaogong/minimind_dataset)公开了轻量及完整版预训练混合集，可参考其短文本抽样和复现流程。拾言继续用可追溯的中英文正文和独立留出集。
+[MiniMind-3](https://huggingface.co/datasets/jingyaogong/minimind_dataset)公开了轻量及完整版预训练混合集，可参考其短文本抽样和复现流程。Wispell继续用可追溯的中英文正文和独立留出集。
 
 ## 长上下文
 

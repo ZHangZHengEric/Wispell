@@ -1,6 +1,6 @@
 # Agent SFT 语料
 
-训练机 `rcrai-4090` 上，本次语料位于 `/gfs/zhangzheng/shiyan/agent-sft-v1/`。原始分片在 `raw/`，清洗后的逐会话 JSONL 在 `pool/`。每个输出分片沿用发布仓库和源文件目录，`pool/report.json` 记录逐文件的条数、字节、哈希、语言、推理模式、工具调用和过滤原因。
+训练机 `rcrai-4090` 上，本次语料位于 `/gfs/zhangzheng/wispell/agent-sft-v1/`。原始分片在 `raw/`，清洗后的逐会话 JSONL 在 `pool/`。每个输出分片沿用发布仓库和源文件目录，`pool/report.json` 记录逐文件的条数、字节、哈希、语言、推理模式、工具调用和过滤原因。
 
 当前语料为 [v2.3 中英文 Agent 与无工具问答](agent-sft-v23.md)，训练使用[推理控制和助手目标掩码](agent-sft-training.md)。以下记录 v1 来源池。
 
@@ -42,7 +42,7 @@
 在仓库根目录运行，清洗环境需要 Python 3.10+、PyArrow 和 orjson。本次使用 PyArrow 23.0.1 和 orjson 3.11.7。输出目录须是新目录。
 
 ```bash
-ROOT=/gfs/zhangzheng/shiyan/agent-sft-v1
+ROOT=/gfs/zhangzheng/wispell/agent-sft-v1
 python3 scripts/corpus/download_pretrain_sources.py \
   --manifest docs/agent-sft-sources.tsv --raw-dir "$ROOT/raw" \
   --receipt "$ROOT/download-receipt.json" --workers 4
@@ -51,4 +51,4 @@ python3 scripts/corpus/prepare_agent_sft.py \
   --output-dir "$ROOT/pool-rebuilt"
 ```
 
-v1 是来源池。带身份清洗、数据划分和拾言模板适配的交付见 [v2.1 训练说明](agent-sft-training.md)。
+v1 是来源池。带身份清洗、数据划分和Wispell模板适配的交付见 [v2.1 训练说明](agent-sft-training.md)。

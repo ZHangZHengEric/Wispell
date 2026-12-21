@@ -10,7 +10,7 @@ tokenizer=$2
 output=$3
 shift 3
 
-exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-4}" -m shiyan.train \
+exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-4}" -m wispell.train \
   --stage pretrain --train_file "$data/train" --validation_file "$data/validation" \
   --tokenizer_dir "$tokenizer" --output_dir "$output" \
   --bf16 true --attention_backend packed_sliding_flex --max_seq_length 8192 \
@@ -22,5 +22,5 @@ exec torchrun --standalone --nproc-per-node="${NPROC_PER_NODE:-4}" -m shiyan.tra
   --eval_on_start true --eval_strategy steps --eval_steps 500 \
   --save_strategy steps --save_steps 500 --save_total_limit 4 \
   --logging_first_step true --logging_steps 20 --include_num_input_tokens_seen true \
-  --disable_tqdm true --seed 44 --report_to "${SHIYAN_REPORT_TO:-none}" \
-  --run_name "${SHIYAN_RUN_NAME:-$(basename -- "$output")}" "$@"
+  --disable_tqdm true --seed 44 --report_to "${WISPELL_REPORT_TO:-none}" \
+  --run_name "${WISPELL_RUN_NAME:-$(basename -- "$output")}" "$@"

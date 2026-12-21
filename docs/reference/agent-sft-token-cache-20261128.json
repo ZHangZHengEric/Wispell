@@ -1,8 +1,8 @@
 {
   "training_code": "b227f3af6e34541f4359fa7b0b92826df9449692",
-  "training_checkout": "/gfs/zhangzheng/repos/Shiyan-sft-20261128",
-  "source": "/gfs/zhangzheng/shiyan/sft-ready-20gb-20261128",
-  "tokenizer": "/gfs/zhangzheng/shiyan/prepared/tokenizer-v1",
+  "training_checkout": "/gfs/zhangzheng/repos/Wispell-sft-20261128",
+  "source": "/gfs/zhangzheng/wispell/sft-ready-20gb-20261128",
+  "tokenizer": "/gfs/zhangzheng/wispell/prepared/tokenizer-v1",
   "tokenizer_json_sha256": "d78064363d244ac891ea543d759feffd0dcbcc8f4e3113c2ac0a155ba5433035",
   "checks": {
     "fields": [
@@ -15,7 +15,7 @@
     "trainer_smoke": "one CPU update and evaluation using a cache of real bilingual samples, small model config"
   },
   "main": {
-    "root": "/gfs/zhangzheng/shiyan/sft-tokens-20gb-20261128",
+    "root": "/gfs/zhangzheng/wispell/sft-tokens-20gb-20261128",
     "readback": {
       "validation": {
         "samples": 234,
@@ -43,7 +43,7 @@
       "over_256k": 36,
       "bytes": 62023673560,
       "identity": {
-        "format": "shiyan-agent-arrow-v1",
+        "format": "wispell-agent-arrow-v1",
         "tokenizer_sha256": "663a60c9d15124d2cb683cf5fc146a4a743dbaeb9ecbf3cf4b6d0179c6f1dcc6",
         "encoder_sha256": "2f7160fb7f80dbba18a9d976d70cd99de0b41000fb8d1b5e161d16a8be4d7020"
       },
@@ -58,7 +58,7 @@
       "over_256k": 0,
       "bytes": 571237816,
       "identity": {
-        "format": "shiyan-agent-arrow-v1",
+        "format": "wispell-agent-arrow-v1",
         "tokenizer_sha256": "663a60c9d15124d2cb683cf5fc146a4a743dbaeb9ecbf3cf4b6d0179c6f1dcc6",
         "encoder_sha256": "2f7160fb7f80dbba18a9d976d70cd99de0b41000fb8d1b5e161d16a8be4d7020"
       },
@@ -68,7 +68,7 @@
     }
   },
   "identity": {
-    "root": "/gfs/zhangzheng/shiyan/sft-identity-tokens-20261128",
+    "root": "/gfs/zhangzheng/wispell/sft-identity-tokens-20261128",
     "readback": {
       "validation": {
         "samples": 5,
@@ -96,7 +96,7 @@
       "over_256k": 0,
       "bytes": 51480,
       "identity": {
-        "format": "shiyan-agent-arrow-v1",
+        "format": "wispell-agent-arrow-v1",
         "tokenizer_sha256": "663a60c9d15124d2cb683cf5fc146a4a743dbaeb9ecbf3cf4b6d0179c6f1dcc6",
         "encoder_sha256": "2f7160fb7f80dbba18a9d976d70cd99de0b41000fb8d1b5e161d16a8be4d7020"
       },
@@ -111,7 +111,7 @@
       "over_256k": 0,
       "bytes": 7056,
       "identity": {
-        "format": "shiyan-agent-arrow-v1",
+        "format": "wispell-agent-arrow-v1",
         "tokenizer_sha256": "663a60c9d15124d2cb683cf5fc146a4a743dbaeb9ecbf3cf4b6d0179c6f1dcc6",
         "encoder_sha256": "2f7160fb7f80dbba18a9d976d70cd99de0b41000fb8d1b5e161d16a8be4d7020"
       },

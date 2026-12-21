@@ -1,6 +1,6 @@
-# 拾言实验室
+# Wispell Lab
 
-在 Mac 上加载 Shiyan 1 的本地 Transformers checkpoint，测试中文续写、问答和模型困惑度。界面使用 SwiftUI，推理与评估使用本地 PyTorch。首次安装依赖后可以离线使用。
+在 Mac 上加载 Wispell 1 的本地 Transformers checkpoint，测试中文续写、问答和模型困惑度。界面使用 SwiftUI，推理与评估使用本地 PyTorch。首次安装依赖后可以离线使用。
 
 ## 运行
 
@@ -8,7 +8,7 @@
 
 ```sh
 bash desktop/build.sh
-open "desktop/build/拾言实验室.app"
+open "desktop/build/Wispell Lab.app"
 ```
 
 打开后点击「载入模型」，选择含有 config.json、tokenizer.json 和 safetensors 权重的一代 checkpoint 目录。也可以把 checkpoint 的绝对路径作为 build.sh 的第一个参数，设为首次启动的默认模型。构建会把 Python 依赖安装在 desktop/.venv，应用记录这个环境的绝对路径。移动仓库或换 Mac 后重新构建一次。
@@ -20,6 +20,6 @@ open "desktop/build/拾言实验室.app"
 - **思考**位于多轮聊天的「推理参数」顶部。支持思考的 SFT 模板默认关闭思考，开启后可选低、中、高。三档最多分别使用总输出额度的约四分之一、二分之一、四分之三来思考，模型可以提前作答。点开「思考过程」可查看该轮内容，追问会带上保留轮次的思考和各自的强度。
 - **推理参数**包含计算设备、输出 token 上限、采样开关、温度、Top-P、Top-K、重复惩罚和种子。自动模式优先使用 MPS。单次请求独立加载模型，输出区的耗时从生成开始计，不含权重加载。
 - **困惑度评估**支持粘贴或导入最多 1 MB 的 UTF-8 文本。按模型上下文长度计算，长文本采用半窗步长，每个目标 token 只计分一次。使用分词器的 BOS 作为起始上下文，不追加 EOS。困惑度等于逐 token 平均交叉熵的指数。比较 checkpoint 时使用相同的文本和分词器。
-- **实验记录**在本机保存输入、推理参数、模型路径和结果，可回到对应页面载入设置复测。记录位于 `~/Library/Application Support/ShiyanLab/history.json`。
+- **实验记录**在本机保存输入、推理参数、模型路径和结果，可回到对应页面载入设置复测。记录位于 `~/Library/Application Support/WispellLab/history.json`。
 
 模型文件保留在其原始目录。重新打开应用时会记住所选模型。

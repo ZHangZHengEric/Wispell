@@ -28,4 +28,4 @@ exec bash "$script_dir/pretrain.sh" \
   --eval_strategy steps --eval_steps "$interval" --eval_on_start true --learning_rate 0.0003 \
   --lr_scheduler_type cosine --warmup_steps 500 --disable_tqdm true --seed 44 \
   --save_strategy steps --save_steps "$interval" --save_total_limit 4 \
-  --run_name "${SHIYAN_RUN_NAME:-$(basename -- "$output")}"
+  --run_name "${WISPELL_RUN_NAME:-$(basename -- "$output")}"

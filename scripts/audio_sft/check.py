@@ -5,8 +5,8 @@ from collections import Counter
 from pathlib import Path
 
 from transformers import AutoTokenizer
-from shiyan.audio_sft import AUDIO, conversation, encode_audio, load_audio_example
-from shiyan.sft_protocol import AGENT_TEMPLATE
+from wispell.audio_sft import AUDIO, conversation, encode_audio, load_audio_example
+from wispell.sft_protocol import AGENT_TEMPLATE
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--tokenizer", required=True)

@@ -19,6 +19,6 @@ exec docker run --rm \
   --mount "type=bind,source=$checkpoint,target=/model,readonly" \
   -e HF_HUB_OFFLINE=1 -e VLLM_NO_USAGE_STATS=1 \
   vllm/vllm-openai:v0.32.0 /model \
-  --served-model-name shiyan --model-impl transformers --dtype bfloat16 \
+  --served-model-name wispell --model-impl transformers --dtype bfloat16 \
   --gpu-memory-utilization "${GPU_MEMORY_UTILIZATION:-0.15}" \
   --max-num-seqs 4 "$@"

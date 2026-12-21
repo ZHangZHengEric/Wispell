@@ -314,7 +314,7 @@
       }
     },
     {
-      "output": "shiyan/identity.jsonl",
+      "output": "wispell/identity.jsonl",
       "source_sha256": "f3591bb3a4e55a90603f8026becf53ce126e3663ceb75064735486081841b303",
       "counts": {
         "payload_bytes": 2254,

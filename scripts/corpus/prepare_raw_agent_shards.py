@@ -1,4 +1,4 @@
-"""Convert selected raw Shiyan JSONL shards into native, schema-checked Agent SFT."""
+"""Convert selected raw Wispell JSONL shards into native, schema-checked Agent SFT."""
 import argparse
 import hashlib
 import re
@@ -12,7 +12,7 @@ import orjson
 from scripts.corpus.curate_agent_sft import INLINE, LEAK, identity_reason, partition
 from scripts.corpus.prepare_agent_sft import conversation
 from scripts.corpus.sft_messages import instruction_messages
-from shiyan.agent_tools import validate_tool_calls
+from wispell.agent_tools import validate_tool_calls
 
 TOOLS_BLOCK = re.compile(r"<tools>\s*(.*?)\s*</tools>", re.S)
 CALL_BLOCK = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.S)
@@ -188,7 +188,7 @@ def main():
     if args.output.exists():
         raise FileExistsError(args.output)
     manifest = orjson.loads((args.raw / "manifest.json").read_bytes())
-    with TemporaryDirectory(dir=args.output.parent, prefix=".shiyan-sft-schema-") as tmp:
+    with TemporaryDirectory(dir=args.output.parent, prefix=".wispell-sft-schema-") as tmp:
         stage = Path(tmp) / "pool"
         with ProcessPoolExecutor(args.workers) as workers:
             jobs = [(args.raw / s["path"], stage, Path(s["path"]), s["sha256"]) for s in manifest["shards"]]

@@ -49,7 +49,7 @@ struct ChatView: View {
             HStack(spacing: 12) {
                 Mark().frame(width: 36, height: 36)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Shiyan 1").font(.system(size: 18, weight: .medium, design: .serif))
+                    Text("Wispell 1").font(.system(size: 18, weight: .medium, design: .serif))
                     Text(lab.name).lineLimit(1).truncationMode(.middle).font(.caption.monospaced()).foregroundStyle(Color.quiet)
                 }
                 Spacer()
@@ -80,7 +80,7 @@ struct ChatView: View {
                     if lab.turns.isEmpty && draft.submitted == nil {
                         VStack(spacing: 12) {
                             Image(systemName: "bubble.left.and.bubble.right").font(.system(size: 32, weight: .light))
-                            Text("和 Shiyan 1 聊聊").font(.headline)
+                            Text("和 Wispell 1 聊聊").font(.headline)
                         }.foregroundStyle(Color.pine).allowsHitTesting(false)
                     }
                 }
@@ -98,7 +98,7 @@ struct ChatView: View {
                         lab.start(.chat)
                     }.frame(height: 46)
                     if draft.input.isEmpty {
-                        Text("给 Shiyan 1 发消息…").font(.system(size: 14)).foregroundStyle(Color.quiet)
+                        Text("给 Wispell 1 发消息…").font(.system(size: 14)).foregroundStyle(Color.quiet)
                             .padding(.leading, 5).padding(.top, 1).allowsHitTesting(false)
                     }
                 }
@@ -118,7 +118,7 @@ struct ChatView: View {
             HStack(alignment: .top, spacing: 10) {
                 Mark().frame(width: 28, height: 28)
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Shiyan 1").font(.caption.weight(.semibold)).foregroundStyle(Color.pine)
+                    Text("Wispell 1").font(.caption.weight(.semibold)).foregroundStyle(Color.pine)
                     if let reasoning, !reasoning.isEmpty {
                         DisclosureGroup("思考过程") { Text(reasoning).font(.callout).textSelection(.enabled) }
                     }

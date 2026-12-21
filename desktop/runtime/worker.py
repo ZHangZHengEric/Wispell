@@ -1,4 +1,4 @@
-"""Local JSON-lines worker for the Shiyan 1 macOS workbench."""
+"""Local JSON-lines worker for the Wispell 1 macOS workbench."""
 import json
 import math
 import os
@@ -67,7 +67,7 @@ def run(req):
     path = Path(req["model"])
     cfg = json.loads((path / "config.json").read_text())
     if cfg.get("model_type") != "qwen3":
-        raise ValueError("请选择 Shiyan 1 的 Qwen3 checkpoint 目录。")
+        raise ValueError("请选择 Wispell 1 的 Qwen3 checkpoint 目录。")
     device = req.get("device", "auto")
     if device == "auto":
         device = "mps" if torch.backends.mps.is_available() else "cpu"
@@ -120,7 +120,7 @@ def run(req):
         stops = [tokenizer.eos_token_id, tokenizer.convert_tokens_to_ids("<|im_end|>")]
         options["eos_token_id"] = list(dict.fromkeys(i for i in stops if i is not None))
         if mode in {"auto", "agent"} and "reasoning_effort" in (tokenizer.chat_template or ""):
-            from shiyan.agent import AgentThinkingBudget
+            from wispell.agent import AgentThinkingBudget
             budget = 0
             if thinking:
                 share = {"low": 1, "medium": 2, "high": 3}[effort]

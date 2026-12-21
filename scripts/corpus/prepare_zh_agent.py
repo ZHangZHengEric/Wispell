@@ -1,4 +1,4 @@
-"""Convert Chinese training sources into complete Shiyan tool conversations."""
+"""Convert Chinese training sources into complete Wispell tool conversations."""
 
 import argparse
 import hashlib
