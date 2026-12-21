@@ -64,6 +64,7 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
         counts = data.reduce_sum(torch.tensor(counts, device=device)).tolist()
     nvis = max(sum(counts[:2]), 1)
     totals = torch.zeros(len(NAMES), device=device)
+    zero_count = totals.new_zeros(())
     scores = Scores(device)
     # Raw history is replayed through the live encoder. Do not keep stale
     # detached memory or retain every DiT backward graph across spans.
@@ -104,7 +105,9 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
                         targets=z,
                     )
                 else:
-                    fm, estimate = net.flow(code, z, refs_z)
+                    t = net.sample_time(z, a.one_jump)
+                    zero_count += (t == 0).sum()
+                    fm, estimate = net.flow(code, z, refs_z, t=t, one_jump=a.one_jump)
                     terms[0] = fm * n / nvis
                     pred = net.decode(estimate, pixels.shape[-2:])
                 selection = list(range(n)) if evaluate else list(take)
@@ -189,7 +192,9 @@ def objective(net, lp, pack, idx, a, world, device, *, evaluate=False):
     assert seen == a.length
     if evaluate:
         return scores.finish("fixed_train")
-    logs = scores.finish("train_interpolated", True)
+    logs = scores.finish("train_jump" if a.one_jump else "train_interpolated", True)
+    if a.one_jump:
+        logs["train/visual_t_zero_fraction"] = float(data.reduce_sum(zero_count)) / nvis
     logs.update(
         {
             "train/" + name: value
@@ -240,6 +245,8 @@ def launch(a):
             k: v for k, v in vars(a).items() if k not in ("resume", "out", "stop_after")
         },
     )
+    if not a.one_jump:
+        cfg.pop("one_jump")  # preserve standard V2 checkpoint compatibility
     if rank == 0:
         print(json.dumps(cfg), flush=True)
     params = list(net.parameters())
@@ -410,5 +417,10 @@ if __name__ == "__main__":
         audio_lr=0.0005,
     ).items():
         p.add_argument("--" + k.replace("_", "-"), type=type(v), default=v)
+    p.add_argument(
+        "--one-jump",
+        action="store_true",
+        help="25% pure noise, otherwise a detached Euler step from 0 to t",
+    )
     p.add_argument("--resume", action="store_true")
     launch(p.parse_args())

@@ -106,3 +106,50 @@ class Check(unittest.TestCase):
         whole = self.net.reader(z)
         separate = torch.cat([self.net.reader(row) for row in z.split(1)])
         torch.testing.assert_close(whole, separate, atol=1e-5, rtol=1e-5)
+
+    def test_jump_state_and_target(self):
+        m = self.net
+        z = torch.randn(3, 1, 2, 2, 256, requires_grad=True)
+        noise = torch.randn_like(z)
+        t = torch.tensor([0.0, 0.5, 0.99])
+        c = torch.randn(3, 64)
+        velocities = [torch.randn_like(z, requires_grad=True) for _ in range(2)]
+        calls = []
+
+        def probe(state, time, prepared):
+            calls.append((state, time, torch.is_grad_enabled()))
+            return velocities[len(calls) - 1]
+
+        with patch.object(m.dit, "forward", side_effect=probe):
+            loss, end = m.flow(c, z, noise=noise, t=t, one_jump=True)
+        self.assertEqual([x[2] for x in calls], [False, True])
+        torch.testing.assert_close(calls[0][1], torch.zeros_like(t))
+        torch.testing.assert_close(calls[1][1], t)
+        u = t.view(3, 1, 1, 1, 1)
+        state = noise + u * velocities[0]
+        torch.testing.assert_close(calls[1][0], state)
+        torch.testing.assert_close(end, state + (1 - u) * velocities[1])
+        torch.testing.assert_close(
+            loss, ((end - z) / (1 - u).clamp_min(1 / 16)).square().mean()
+        )
+        loss.backward()
+        self.assertIsNone(velocities[0].grad)
+        self.assertIsNone(z.grad)
+        self.assertGreater(velocities[1].grad.norm(), 0)
+
+    def test_jump_amp_and_distribution(self):
+        m = self.net
+        t = m.sample_time(torch.empty(100000), True)
+        self.assertAlmostEqual(float((t == 0).float().mean()), 0.25, delta=0.005)
+        self.assertAlmostEqual(float(t[t > 0].mean()), 0.5, delta=0.005)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            c, z, _ = m.encode(torch.rand(2, 4, 3, 32, 32))
+            loss, _ = m.flow(c, z, one_jump=True)
+        loss.backward()
+        for p in (
+            m.reader.queries,
+            m.dit.blocks[0].mod.weight,
+            m.dit.blocks[-1].mod.weight,
+            m.dit.out[-1].weight,
+        ):
+            self.assertGreater(p.grad.norm(), 0)

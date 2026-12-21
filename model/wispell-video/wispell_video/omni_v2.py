@@ -395,16 +395,44 @@ class OmniV2(nn.Module):
     def decode(self, z, size):
         return self.visual.decode(z * self.config.scale, size)
 
-    def flow(self, code, z, history=(), *, t=None, noise=None):
+    @staticmethod
+    def sample_time(z, one_jump):
+        uniform = torch.rand(len(z), device=z.device)
+        return ((uniform - 0.25) / 0.75).clamp_min(0) if one_jump else uniform
+
+    def flow(self, code, z, history=(), *, t=None, noise=None, one_jump=False):
         # Stop only the velocity labels and the interpolation target.
         goal = z.detach()
         if noise is None:
             noise = torch.randn_like(goal)
         if t is None:
-            t = torch.rand(len(goal), device=goal.device)
+            t = self.sample_time(goal, one_jump)
         u = t[:, None, None, None, None]
-        state = torch.lerp(noise, goal, u)
         prepared = self.dit.prepare(code, z.shape, history, z)
+        if one_jump:
+            # Reuse the differentiable condition. Never cache no-grad casts
+            # of DiT parameters for the second (trainable) call.
+            with (
+                torch.no_grad(),
+                torch.autocast(
+                    z.device.type,
+                    enabled=torch.is_autocast_enabled()
+                    if z.is_cuda
+                    else torch.is_autocast_cpu_enabled(),
+                    dtype=torch.get_autocast_gpu_dtype()
+                    if z.is_cuda
+                    else torch.get_autocast_cpu_dtype(),
+                    cache_enabled=False,
+                ),
+            ):
+                initial = self.dit(noise, torch.zeros_like(t), prepared)
+                state = noise + u * initial
+            velocity = self.dit(state, t, prepared)
+            endpoint = state + (1 - u) * velocity
+            # Velocity error from the actual state, downweighted near t=1.
+            error = (endpoint - goal) / (1 - u).clamp_min(1 / 16)
+            return error.square().mean(), endpoint
+        state = torch.lerp(noise, goal, u)
         velocity = self.dit(state, t, prepared)
         error = (velocity - (goal - noise)).square()
         return error.mean(), state + (1 - u) * velocity

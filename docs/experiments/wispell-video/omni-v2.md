@@ -1,6 +1,14 @@
 # Wispell Omni V2 全量重建
 
-[模型](../../../model/wispell-video/wispell_video/omni_v2.py) · [训练入口](../../../model/wispell-video/experiments/train_omni_v2.py) · [单测](../../../model/wispell-video/test_omni_v2.py) · [本轮 SwanLab](https://swanlab.cn/@qiaoba/shiyan-video/runs/zjr2kf55)
+[模型](../../../model/wispell-video/wispell_video/omni_v2.py) · [训练入口](../../../model/wispell-video/experiments/train_omni_v2.py) · [单测](../../../model/wispell-video/test_omni_v2.py) · [三卡标准流匹配](https://swanlab.cn/@qiaoba/shiyan-video/runs/zjr2kf55)
+
+## 12 月 21 日单卡续项
+
+三卡标准流匹配在第 704 步保存后停止。[单卡新训练](https://swanlab.cn/@qiaoba/shiyan-video/runs/hl9om5hb)使用 GPU 1，从相同随机种子初始化，不读取旧权重。复用下方命令的清单，改为单进程、独立输出目录并添加 `--one-jump`。恢复同一实验时同时传入 `--resume --one-jump`。每次优化器更新 128 个位置，20 轮共 96,250 步。比较两轮时应对齐已训练位置数量和固定包指标。
+
+每个视觉位置以 25% 概率取 t=0，其余均匀采样。第一次 DiT 在无梯度下用纯噪声 e 估计初始流速，得到 x=e+t·v(e,0)。第二次从 x 预测流速，得到终点 y=x+(1−t)·v(x,t)。流速损失计算 mean(((y−Z)/max(1−t,1/16))²)，Z 是停止梯度的真实网格。画面监督仍使用解码后的 y。接近终点时误差会放大，两版 loss 绝对值不可直接比较。
+
+`train_jump` 记录实际训练状态的分数，`train/visual_t_zero_fraction` 记录当步视觉位置的零时刻占比。`fixed_train` 仍从纯噪声开始两步重建。
 
 ## 数据流
 
