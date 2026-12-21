@@ -1,6 +1,19 @@
 # Shiyan Micro · 2026-12-15
 
-## 正在训练的 4 层模型
+## 2026-12-21 · 12 层四卡预训练
+
+[12 层训练曲线](https://swanlab.cn/@qiaoba/shiyan/runs/sw1orr9e)。4 层训练停止于第 89621 步，扩层使用最近完整检查点 89500，之后 121 次更新未迁移。12 层从本阶段第 0 步计数。历史验证 loss 从 2.77963 变为 4.37004，混合留出 loss 从 2.06785 变为 3.26276。
+
+沿用总预算 100B。12 层阶段计划更新 12226 步，约 12.02B 个位置。ZeRO-3 四卡，每卡 3 条，长度 8192，累计 10 次，每次更新仍为 983040 个位置。重建 AdamW，预热 500 步至 5e-5，再余弦衰减到 5e-6。每 500 步评估并保存。训练种子换成 45 重新打乱，可能重复看到四层阶段训练过的样本。两阶段的 epoch 分别计数。
+
+复现时在新工作目录按下文扩层，将输出目录指定为 init，然后运行以下命令。PACKED、REPO 和训练环境沿用四层作业。
+
+```bash
+cp init/expansion.json init.ready
+bash "$REPO/scripts/micro_4l/launch.sh" grow89500
+```
+
+## 4 层阶段
 
 [训练曲线](https://swanlab.cn/@qiaoba/shiyan/runs/2tr2hmr7) · [配置](../../../configs/shiyan-micro-4l-q32.json) · [启动脚本](../../../scripts/micro_4l/launch.sh)
 

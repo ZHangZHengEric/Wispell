@@ -7,7 +7,7 @@ Flux 研究如何让文字、图像、视频和声音共享时间主干，按时
 | 基线 | 结构与进展 |
 | --- | --- |
 | [Flux Nano](docs/experiments/shiyan-micro/README.md) | 512 维 MoE，作为扩宽和迁移实验的起点 |
-| [Flux Micro](docs/shiyan-micro.md) | 4096 维 MoE。当前从随机参数训练 4 层模型，验证后再研究扩到 12 层 |
+| [Flux Micro](docs/shiyan-micro.md) | 4096 维 MoE。已从 4 层扩到 12 层，总参数 2.415B，每个 token 激活约 0.546B |
 | [Flux Mini](docs/shiyan-mini.md) | 约 8B 总参数、每个位置激活约 0.58B 的设计方案 |
 
 [语言模型训练指南](docs/guides/training.md) · [早期稠密基线](model/shiyan/) · [对话与工具调用基线](model/shiyan-2/)

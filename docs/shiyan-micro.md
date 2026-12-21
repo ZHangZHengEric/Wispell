@@ -1,6 +1,6 @@
 # Shiyan Micro 语言预训练
 
-当前主线见 [4 层随机初始化与扩宽复盘](experiments/shiyan-micro/README.md)。以下记录 12 层历史配置与测速。
+当前主线见 [4 层初始化、12 层扩层与训练记录](experiments/shiyan-micro/README.md)。以下记录 12 层历史配置与测速。
 
 四张独占的 32 GiB GPU 上原先首选 Shiyan-Micro-2.67B-A798M，宽度 4096，预训练长度 8192。3072 维作为显存不足时的备选，序列长度保持不变。8B 保留 [Shiyan-Mini](shiyan-mini.md) 名称。当前多模态接口仍为 2048 维。若要让一个视觉块携带更多独立信息，后续还要同步调整压缩器输出和视觉头条件输入。
 
