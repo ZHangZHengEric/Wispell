@@ -291,6 +291,11 @@ def rollout_loss(head, prepared, noise, u, target, counts):
             state = torch.lerp(noise.float(), end, t[:, None, None, None])
     counts[0].add_((t == 0).sum())
     counts[1].add_(t.numel())
+    if getattr(head, "layout_weight", 0) and torch.is_grad_enabled():
+        # Taken before DiT. Keep only this scalar graph until the span backward.
+        head.layout_loss = cell_objective(
+            (prepared[1].float() - goal).square(), head.cell_weight, head.cell_floor
+        ).mean()
     clean = head.endpoint(prepared, state, t)
     error = (clean - goal).square()
     if getattr(head, "cell_weight", 0):

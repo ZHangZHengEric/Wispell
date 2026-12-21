@@ -25,6 +25,9 @@ class SpatialEndpoint(micro.MeasuredField):
         return feedback_prefix(self, prepared, noise, self.steps, self.steps)[0]
 
     def prepare_image(self, hidden, height, width, reference_grids=()):
+        if getattr(self, "learned_image", False):
+            ctx = self.core.prepare_image(hidden, height, width, reference_grids)
+            return ctx, self.image_out(hidden, height, width)
         if not getattr(self, "pair_image", False):
             return super().prepare_image(hidden, height, width, reference_grids)
         from sparse_heads import decode_pairs

@@ -605,6 +605,10 @@ def main(a):
         signature["image_codec_loss"] = a.image_codec_loss
     if a.image_repeat != 1:
         signature["image_repeat"] = a.image_repeat
+    if a.layout_weight:
+        if "cell_weight" not in signature:
+            raise ValueError("layout supervision requires a cell objective")
+        signature["layout_weight"] = net.visual.head.layout_weight = a.layout_weight
     codec = [
         net.visual.analysis,
         net.visual.synthesis,
@@ -825,6 +829,7 @@ def main(a):
             valid_patches = int(reduce_sum(torch.tensor(local_patches, device=device)))
             inverse = torch.linalg.pinv(net.sound.synthesis.weight.detach().float())
         totals = torch.zeros(6, device=device)
+        layout_total = totals.new_zeros(())
         if "cell_weight" in signature:
             grid_mse = totals.new_zeros(())
         seen = 0
@@ -903,6 +908,11 @@ def main(a):
                     net.fusion.encode.weight if proxy is None else condition,
                 )
                 audited = True
+            layout_term = 0.0
+            if a.layout_weight and kind != "music":
+                layout_term = net.visual.head.layout_loss * (n / max(1, sum(counts[:2])))
+                del net.visual.head.layout_loss
+                layout_total += layout_term.detach()
             # Sum globally normalized task means; gradient sync averages ranks.
             audio_loss = (
                 values[3]
@@ -912,6 +922,7 @@ def main(a):
             (
                 (
                     values[:2].sum()
+                    + a.layout_weight * layout_term
                     + values[2] / a.codec_main_scale
                     + a.audio_weight * audio_loss
                 )
@@ -1002,10 +1013,13 @@ def main(a):
         if "cell_weight" in signature:
             result["train/grid_mse"] = float(reduce_sum(grid_mse))
             result["train/cell_penalty"] = result[flow_key] - result["train/grid_mse"]
+        if a.layout_weight:
+            result["train/layout_objective"] = float(reduce_sum(layout_total))
         result.update(quality.finish())
         result["train/loss"] = (
             result[flow_key]
             + result["train/picture"]
+            + a.layout_weight * result.get("train/layout_objective", 0.0)
             + result["train/codec"]
             + a.audio_weight
             * (
@@ -1114,6 +1128,8 @@ def cli(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--modality-probe", action="store_true",
                    help="Audit per-modality gradients in single-GPU Micro training.")
+    p.add_argument("--layout-weight", type=float,
+                   help="Supervise the expanded spatial grid before DiT.")
     p.add_argument("--head-only-grid", action="store_true",
                    help="Restrict auxiliary grid gradients to the visual head.")
     p.add_argument("--micro-checkpoint",type=Path)
@@ -1253,6 +1269,10 @@ def cli(argv=None):
         )
         saved = header["config"]
         del header
+    if args.layout_weight is None:
+        args.layout_weight = saved.get("layout_weight", 0.0)
+    if args.layout_weight < 0 or not math.isfinite(args.layout_weight):
+        p.error("layout-weight must be finite and nonnegative")
     if args.codec_main_scale is None:
         args.codec_main_scale = saved.get("codec_main_scale", 1.0)
     if not 0 < args.codec_main_scale <= 1:

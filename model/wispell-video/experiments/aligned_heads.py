@@ -109,7 +109,7 @@ CELL_ARMS = (
     "frame_neighbor",
 )
 PAIR_ARMS = ("frame_sparse", *CELL_ARMS)
-LIFT_ARMS = ("frame_lift", *PAIR_ARMS)
+LIFT_ARMS = ("frame_lift", "frame_learned", *PAIR_ARMS)
 REFINE_ARMS = ("frame_refine", *LIFT_ARMS)
 DIRECT_ARMS = ("frame_direct", *REFINE_ARMS)
 
@@ -203,7 +203,11 @@ def configure(net, arm="aligned"):
                 from sparse_heads import install_pairs
 
                 install_pairs(net)
-            if arm in CELL_ARMS:
+            if arm == "frame_learned":
+                from learned_condition import install as install_learned
+
+                install_learned(net)
+            if arm in CELL_ARMS or arm == "frame_learned":
                 net.visual.head.cell_weight = 2.0
                 net.visual.head.cell_floor = 0.001
             if arm in ("frame_local", "frame_rank_local"):

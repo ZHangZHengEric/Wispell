@@ -58,7 +58,7 @@ def models(path, device="cuda"):
     # The observed encoder and both codec paths remain fixed throughout AR.
     groups = {
         "projection": [
-            net.fusion.expand,
+            net.fusion.expand if hasattr(net.fusion, "expand") else net.fusion.picture,
             net.visual.head.writer,
             net.visual.head.image_out,
             net.visual.head.expand,
