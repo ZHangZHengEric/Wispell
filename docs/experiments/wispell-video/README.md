@@ -1,5 +1,7 @@
 # Wispell Video 实验记录
 
+**[音频生成基线 · Qwen3 独立子 token 与三首歌过拟合](audio-subtokens.md)**
+
 **[当前 Omni V2 基线、启动命令与实验对照](omni-v2.md)**
 
 **历史记录 [2026-12-16 实验交接](reconstruction-handoff.md)** · [训练与检查点清单](reconstruction-runs.tsv) · [完整留出集成绩表](reconstruction-scores.tsv)
