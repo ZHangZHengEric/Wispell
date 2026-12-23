@@ -196,3 +196,41 @@ class Check(unittest.TestCase):
             m.dit.out[-1].weight,
         ):
             self.assertGreater(p.grad.norm(), 0)
+
+
+class LayerwiseConditionTest(unittest.TestCase):
+    def test_shared_init_and_independent_slices(self):
+        from dataclasses import replace
+
+        cfg = Config(width=64, read=32, queries=3, read_layers=2, dit=32, depth=3, audio=32)
+        torch.manual_seed(1981)
+        old = OmniV2(cfg)
+        torch.manual_seed(1981)
+        new = OmniV2(replace(cfg, layerwise_condition=True))
+        for key, p in old.named_parameters():
+            q = new.get_parameter(key)
+            if key.startswith("dit.semantic.1."):
+                q = q[:cfg.dit]
+            torch.testing.assert_close(p, q, rtol=0, atol=0)
+        code = torch.randn(2, cfg.width, requires_grad=True)
+        z = torch.randn(2, 1, 2, 3, 256)
+        t = torch.tensor([0.0, 0.5])
+        semantic = new.dit.prepare(code, z.shape)[0]
+        self.assertEqual(semantic.shape, (cfg.depth, 2, cfg.dit))
+        self.assertFalse(torch.equal(semantic[0], semantic[1]))
+        first = torch.autograd.grad(semantic[0].sum(), new.dit.semantic[1].weight)[0]
+        self.assertEqual(first[cfg.dit:].count_nonzero(), 0)
+        loss, _ = new.flow(code, z, one_jump=True, t=t)
+        loss.backward()
+        grad = new.dit.semantic[1].weight.grad.reshape(cfg.depth, -1)
+        self.assertTrue((grad.norm(dim=-1) > 0).all())
+        self.assertGreater(code.grad.norm().item(), 0)
+        with torch.no_grad():
+            packed = new.dit.semantic[1]
+            packed.weight.copy_(old.dit.semantic[1].weight.repeat(cfg.depth, 1))
+            packed.bias.copy_(old.dit.semantic[1].bias.repeat(cfg.depth))
+            for frames in (1, 4):
+                state = z.expand(-1, frames, -1, -1, -1)
+                prev = old.dit(state, t, old.dit.prepare(code, state.shape))
+                now = new.dit(state, t, new.dit.prepare(code, state.shape))
+                torch.testing.assert_close(prev, now, atol=1e-5, rtol=1e-5)

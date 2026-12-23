@@ -26,6 +26,8 @@ class Config:
     paired_audio: bool = False
     normalized_reconstruction: bool = False
     native_codec: bool = False
+    layerwise_condition: bool = False
+    audio_dit: bool = False
 
 
 class Norm(nn.Module):
@@ -317,6 +319,16 @@ class VelocityDiT(nn.Module):
         self.blocks = nn.ModuleList(Block(d, d // self.dim) for _ in range(c.depth))
         self.out = nn.Sequential(Norm(d), nn.Linear(d, 256))
 
+        self.layerwise_condition = c.layerwise_condition
+        if self.layerwise_condition:
+            # One GEMM for independent row slices. Construct after shared layers
+            # so all common parameters start identically with the same seed.
+            packed = nn.Linear(c.width, c.depth * d)
+            with torch.no_grad():
+                packed.weight[:d].copy_(self.semantic[1].weight)
+                packed.bias[:d].copy_(self.semantic[1].bias)
+            self.semantic[1] = packed
+
     def prepare(self, code, shape, history=(), targets=None):
         # One causal sequence, or a single independent row. History may have
         # different H,W,F. No target i can enter the memory for query i.
@@ -350,8 +362,11 @@ class VelocityDiT(nn.Module):
                 rotor(torch.cat(positions)[None], self.dim),
                 keep[:, None, None, :],
             )
+        semantic = self.semantic(code)
+        if self.layerwise_condition:
+            semantic = semantic.unflatten(-1, (len(self.blocks), -1)).transpose(0, 1)
         return (
-            self.semantic(code),
+            semantic,
             rotor(pos.flatten(0, 1), self.dim),
             rotor(pos.transpose(1, 2).flatten(0, 1), self.dim) if f > 1 else None,
             rotor(pos.flatten(1, 2), self.dim),
@@ -363,8 +378,8 @@ class VelocityDiT(nn.Module):
         phase = t.float()[:, None] * self.freq
         cond = semantic + self.time(torch.cat((phase.cos(), phase.sin()), -1))
         x = self.x(state.flatten(2, 3))
-        for block in self.blocks:
-            x = block(x, cond, *context)
+        for i, block in enumerate(self.blocks):
+            x = block(x, cond[i] if self.layerwise_condition else cond, *context)
         return self.out(x).reshape_as(state).float()
 
 
@@ -388,6 +403,9 @@ class OmniV2(nn.Module):
         self.audio_norm = nn.Identity() if c.paired_audio else Norm(c.width)
         self.refine = None if c.paired_audio else nn.Sequential(Norm(c.width), FF(c.width, c.width))
         self.dit = VelocityDiT(c)
+        if c.audio_dit:
+            from .audio_dit import AudioDiT
+            self.sound.flow = AudioDiT(c.width, c.audio)
         if lm is not None and lm.config.hidden_size != c.width:
             raise ValueError("Micro width must match the media token width")
         self.lm = lm

@@ -15,6 +15,7 @@ from torch.nn import functional as F
 
 import train_mixed_reconstruction as data
 from omni_metric_keys import metric_key
+from wispell_video.audio_dit import reconstruction_flow, sample_reconstruction
 from wispell_video.omni_v2 import Config, OmniV2
 
 
@@ -129,7 +130,7 @@ def clip_modules(groups, logs, device):
     return norms.norm()
 
 
-def backward_terms(terms, world, routes):
+def backward_terms(terms, world, routes, condition=None):
     if routes is None:
         (torch.stack(terms).sum() * world).backward()
         return
@@ -139,7 +140,78 @@ def backward_terms(terms, world, routes):
     for loss, params in zip(terms[3:], (visual, audio), strict=True):
         if loss.requires_grad:
             torch.autograd.backward(loss * world, inputs=params, retain_graph=True)
-    torch.autograd.backward(sum(terms[:3]) * world, inputs=main)
+    main_loss = sum(terms[:3]) * world
+    if condition is None:
+        torch.autograd.backward(main_loss, inputs=main)
+    else:
+        code, grad = condition
+        outputs, grads = [code], [grad]
+        if main_loss.requires_grad:
+            outputs.append(main_loss)
+            grads.append(None)
+        torch.autograd.backward(outputs, grads, inputs=main)
+
+
+def stratified_times(n, samples, device, uniform_prob=0.0):
+    """Stratify component quantiles. Both components have median 0.5."""
+    u = (torch.arange(samples, device=device)[:, None]
+         + torch.rand(samples, n, device=device)) / samples
+    order = torch.rand_like(u).argsort(dim=0)
+    u = u.gather(0, order).clamp(1e-7, 1-1e-7)
+    t = torch.special.ndtri(u).sigmoid()
+    if uniform_prob:
+        # Independent mixture choices. With two draws each block gets
+        # one sample on each side of 0.5, including mixed-component pairs.
+        t = torch.where(torch.rand_like(u) < uniform_prob, u, t)
+    return t
+
+
+def latent_flow(dit, code, z, history, times, noise):
+    # Prepare chronological positions and masks BEFORE replicating the queries.
+    # All replicas share the same real prefix and cannot see one another.
+    k, n = times.shape
+    goal = z.detach().float()
+    sem, space, time, whole, memory = dit.prepare(code, goal.shape, history, goal)
+    def repeat(x):
+        if isinstance(x, tuple):
+            return tuple(repeat(part) for part in x)
+        return x.repeat(k, *([1] * (x.ndim - 1)))
+    if memory is not None:
+        values, phase, mask = memory
+        memory = (values, phase, repeat(mask))
+    sem = sem.repeat(1, k, 1) if sem.ndim == 3 else repeat(sem)
+    ctx = (sem, repeat(space), repeat(time) if time is not None else None,
+           repeat(whole), memory)
+    u = times.reshape(k, n, 1, 1, 1, 1)
+    state = torch.lerp(noise, goal[None], u)
+    v = dit(state.flatten(0, 1), times.flatten(), ctx).reshape_as(state)
+    loss = F.mse_loss(v, goal[None] - noise)
+    with torch.no_grad():
+        end = state + (1 - u) * v
+        err = (end - goal[None]).square().mean()
+    return loss, end[0], err
+
+
+def backward_latent(dit, code, z, history, times, noise, weight):
+    """Accumulate DiT grads per draw, passing summed condition grads back once."""
+    # Independent codecs never receive flow gradients via goal or history.
+    refs = [r.detach() for r in history]
+    leaf = code.detach().requires_grad_(True)
+    total = code.new_zeros((), dtype=torch.float32)
+    error = torch.zeros_like(total)
+    first = None
+    for t, e in zip(times.split(1), noise.split(1), strict=True):
+        # Do not reuse a previous backward's autocast weight graph.
+        with torch.autocast(code.device.type, dtype=torch.bfloat16,
+                            enabled=code.is_cuda, cache_enabled=False):
+            loss, end, err = latent_flow(dit, leaf, z, refs, t, e)
+        with torch.autocast(code.device.type, enabled=False):
+            (loss * (weight / len(times))).backward()
+        if first is None:
+            first = end
+        total += loss.detach() / len(times)
+        error += err / len(times)
+    return total, first, error, leaf.grad
 
 
 def objective(net, lp, pack, idx, a, world, device, routes=None):
@@ -151,10 +223,17 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
     counts = counts + [sum(sc[:3]), sc[4]]
     if world > 1:
         counts = data.reduce_sum(torch.tensor(counts, device=device)).tolist()
+    latent = a.latent_samples
     nvis = max(sum(counts[:2]), 1)
     totals = torch.zeros(len(NAMES), device=device)
     zero_count = totals.new_zeros(())
     scores = Scores(device)
+    audio_fm = net.config.audio_dit
+    # Every rank must enter the same score reductions, even on silent packs.
+    step = idx // world + 1
+    sample_scores = Scores(device) if audio_fm and (
+        step == 1 or (a.eval_every and step % a.eval_every == 0)
+    ) else None
     normalized = net.config.normalized_reconstruction
     power = totals.new_zeros((2, 2))
     grid_error = totals.new_zeros(())
@@ -173,6 +252,7 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
         sound = mask is not None and bool(mask.any())
         if not sound:
             wav = valid = None
+        code_grad = None
         terms = [totals.new_zeros(()) for _ in NAMES]
         with torch.autocast("cuda", torch.bfloat16):
             code, z, az, raw_z, raw_az = net.encode(
@@ -185,15 +265,30 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
                 ]
                 for prior, _, _ in past:
                     refs_z.append(net.visual_grid(prior))
-                t = net.sample_time(z, a.one_jump)
-                zero_count += (t == 0).sum()
-                fm, estimate = net.flow(code, z, refs_z, t=t, one_jump=a.one_jump)
+                if latent:
+                    t = stratified_times(n, latent, device, a.uniform_prob)
+                    noise = torch.randn((latent, *z.shape), device=device, dtype=torch.float32)
+                    if kind == "video" and latent > 1:
+                        fm, estimate, grid_mse, code_grad = backward_latent(
+                            net.dit, code, z, refs_z, t, noise, world * n / nvis
+                        )
+                    else:
+                        fm, estimate, grid_mse = latent_flow(net.dit, code, z, refs_z, t, noise)
+                else:
+                    t = net.sample_time(z, a.one_jump)
+                    zero_count += (t == 0).sum()
+                    fm, estimate = net.flow(code, z, refs_z, t=t, one_jump=a.one_jump)
+                    grid_mse = fm.detach()
                 if normalized:
                     power[0, 0] += z.detach().square().sum()
                     power[0, 1] += z.numel()
-                    grid_error += fm.detach() * z.numel()
+                    grid_error += grid_mse * z.numel()
                 terms[0] = fm * n / nvis
-                pred = net.decode(estimate, pixels.shape[-2:])
+                # One randomly ordered draw per position for metrics only.
+                with torch.set_grad_enabled(not latent), torch.autocast(
+                    "cuda", torch.bfloat16, cache_enabled=False
+                ):
+                    pred = net.decode(estimate, pixels.shape[-2:])
                 selection = list(take)
                 if selection:
                     # Bypass both normalization and its inverse for direct losses.
@@ -220,8 +315,22 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
                     full = valid.reshape(-1, 32, 125).all(-1)
                     power[1, 0] += (az.detach().square().sum(-1) * full).sum()
                     power[1, 1] += full.sum() * az.size(-1)
-                out = net.sound(code, az, oldz, slots[:-1])
-                audio = net.decode_audio(out).reshape_as(wav).float()
+                if audio_fm:
+                    audio_t = stratified_times(n, latent, device, a.uniform_prob)
+                    eps = torch.randn((latent, *az.shape), device=device)
+                    terms[2], out = reconstruction_flow(
+                        net.sound, code, az, oldz, valid, slots, audio_t, eps, counts[3]
+                    )
+                    with torch.no_grad(), torch.autocast("cuda", torch.bfloat16, cache_enabled=False):
+                        audio = net.decode_audio(out).reshape_as(wav).float()
+                        if sample_scores is not None:
+                            sampled = sample_reconstruction(net.sound, code, az, oldz, slots, eps[0])
+                            sample_scores.add("av" if kind == "video" else "music",
+                                              net.decode_audio(sampled).reshape_as(wav).float(),
+                                              wav, valid=valid, source=id(row))
+                else:
+                    out = net.sound(code, az, oldz, slots[:-1])
+                    audio = net.decode_audio(out).reshape_as(wav).float()
                 audio_ix = list(take)
                 if audio_ix:
                     direct_audio = raw_az if net.config.native_codec else az
@@ -229,22 +338,23 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
         if kind != "image":
             history[id(row), start + n] = past + [(pixels, wav, valid)]
         if z is not None:
-            y, gt = pred.flatten(0, 1).float(), pixels.flatten(0, 1)
-            terms[1] = (
-                (
-                    data.image_picture_objective(y, gt, lp)[0]
-                    if kind == "image"
-                    else data.video_picture(y, gt, lp)
-                )
-                * n
-                / nvis
-            )
+            if not latent:
+                y, gt = pred.flatten(0, 1).float(), pixels.flatten(0, 1)
+                picture = (data.image_picture_objective(y, gt, lp)[0]
+                           if kind == "image" else data.video_picture(y, gt, lp))
+                terms[1] = picture * n / nvis
             if selection:
-                terms[3] = (
-                    F.mse_loss(direct.float(), pixels[selection])
-                    * len(selection)
-                    / max(counts[8], 1)
-                )
+                target = pixels[selection]
+                weight = len(selection) / max(counts[8], 1)
+                terms[3] = F.mse_loss(direct.float(), target) * weight
+                if latent:
+                    # Never difference non-adjacent sparse samples.
+                    if kind == "image":
+                        extra = data.image_picture_objective(direct[:, 0].float(), target[:, 0], lp)[0]
+                    else:
+                        extra = torch.stack([data.video_picture(y.float(), gt, lp)
+                                             for y, gt in zip(direct, target, strict=True)]).mean()
+                    terms[3] = terms[3] + extra * weight
             labels = (
                 ["image"] * n
                 if kind == "image"
@@ -268,7 +378,8 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
         if az is not None:
             name = "av" if kind == "video" else "music"
             scores.add(name, audio, wav, valid=valid, source=id(row))
-            terms[2] = data.audio_terms(audio, wav, valid, counts)
+            if not audio_fm:
+                terms[2] = data.audio_terms(audio, wav, valid, counts)
             if audio_ix:
                 target = wav.reshape(n, -1)[audio_ix]
                 keep = valid.reshape(n, -1)[audio_ix]
@@ -276,7 +387,7 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
                 terms[4] = (ad - target).abs().masked_select(keep).sum() / max(
                     counts[9], 1
                 )
-        backward_terms(terms, world, routes)
+        backward_terms(terms, world, routes, None if code_grad is None else (code, code_grad))
         totals += torch.stack([v.detach() for v in terms])
         seen += n
     assert seen == a.length
@@ -302,7 +413,22 @@ def objective(net, lp, pack, idx, a, world, device, routes=None):
         }
     )
     logs["train/loss"] = sum(logs["train/" + k] for k in NAMES)
-    if normalized:
+    if audio_fm:
+        logs["train/audio_velocity_mse"] = logs.pop("train/audio")
+        for key in list(logs):
+            if key.endswith(("/audio_snr", "/audio_si_snr", "/audio_rms_ratio")):
+                logs[key.replace("/audio_", "/interpolated_audio_")] = logs.pop(key)
+        if sample_scores is not None:
+            for key, value in sample_scores.finish("train_eval", True).items():
+                logs[key.replace("/audio_", "/sample8_audio_")] = value
+    if latent:
+        logs.pop("train/picture")
+        logs["train/velocity_mse"] = logs.pop("train/flow")
+        logs["train/flow_samples"] = latent * sum(counts[:2])
+        for key in list(logs):
+            if key.endswith("/dit_psnr"):
+                logs[key.replace("/dit_psnr", "/interpolated_psnr")] = logs.pop(key)
+    elif normalized:
         logs["train/endpoint_mse"] = logs.pop("train/flow")
     logs.update(
         {
@@ -335,11 +461,28 @@ def launch(a):
     )
     packs.shuffle_sources_after = 0
     total = math.ceil(packs.total * a.epochs / (world * a.length))
-    if a.normalized_reconstruction and not (a.independent_codecs and a.one_jump):
+    if not 0 <= a.uniform_prob <= 1 or (a.uniform_prob and not a.latent_samples):
+        raise ValueError("--uniform-prob must be in [0,1] and requires latent FM")
+    if a.latent_samples < 0 or (a.latent_samples and (
+        a.one_jump or not (a.independent_codecs and a.native_codec and a.normalized_reconstruction)
+    )):
+        raise ValueError("Latent FM needs independent native codecs, normalization and no jump")
+    if not a.latent_samples and a.normalized_reconstruction and not (a.independent_codecs and a.one_jump):
         raise ValueError("Normalized reconstruction requires one-jump and independent codecs")
-    net = OmniV2(Config(audio_slots=a.audio_slots, paired_audio=a.paired_audio,
+    if a.audio_dit is None:
+        if a.resume:
+            saved = torch.load(Path(a.out) / "checkpoint.pt", map_location="cpu",
+                               mmap=True, weights_only=True)
+            a.audio_dit = saved["config"]["model"].get("audio_dit", False)
+            del saved
+        else:
+            a.audio_dit = bool(a.latent_samples and a.paired_audio)
+    if a.audio_dit and not (a.paired_audio and a.latent_samples):
+        raise ValueError("Audio DiT requires paired audio and latent FM")
+    net = OmniV2(Config(audio_dit=a.audio_dit, audio_slots=a.audio_slots, paired_audio=a.paired_audio,
                         normalized_reconstruction=a.normalized_reconstruction,
-                        native_codec=a.native_codec)).to(device)
+                        native_codec=a.native_codec,
+                        layerwise_condition=a.layerwise_condition)).to(device)
     clipping = clip_groups(net) if a.normalized_reconstruction else None
     cfg = dict(
         model=asdict(net.config),
@@ -352,6 +495,16 @@ def launch(a):
             k: v for k, v in vars(a).items() if k not in ("resume", "out", "stop_after")
         },
     )
+    if not a.audio_dit:
+        cfg.pop("audio_dit")
+        cfg["model"].pop("audio_dit")
+    if not a.uniform_prob:
+        cfg.pop("uniform_prob")
+    if not a.latent_samples:
+        cfg.pop("latent_samples")
+    if not a.layerwise_condition:
+        cfg.pop("layerwise_condition")
+        cfg["model"].pop("layerwise_condition")
     if not a.native_codec:
         cfg.pop("native_codec")
         cfg["model"].pop("native_codec")
@@ -497,6 +650,9 @@ def launch(a):
                 if a.paired_audio:
                     probes.update(audio_compress=net.sound.compress.weight,
                                   audio_expand=net.sound.out.weight)
+                if a.audio_dit:
+                    probes.update(audio_flow=net.sound.flow.input_proj.weight,
+                                  audio_flow_end=net.sound.flow.layers[-1].condition.weight)
                 if a.audio_slots:
                     probes.update(audio_join=net.sound.join.weight, audio_local=net.sound.local.weight)
                 before = {
@@ -559,7 +715,7 @@ if __name__ == "__main__":
         epochs=20,
         warmup=128,
         workers=3,
-        eval_every=64,  # Legacy checkpoint interval. No separate evaluation pass.
+        eval_every=64,  # Also measure 8-step audio sampling on this training pack.
         eval_steps=2,  # Kept for compatibility with saved run configurations.
         stop_after=0,
         lr=0.0001,
@@ -573,10 +729,18 @@ if __name__ == "__main__":
         action="store_true",
         help="25%% pure noise, otherwise a detached Euler step from 0 to t",
     )
+    p.add_argument("--audio-dit", action=argparse.BooleanOptionalAction, default=None,
+                   help="Enabled for new paired latent FM runs. Resumes inherit the checkpoint.")
     p.add_argument("--paired-audio", action="store_true")
     p.add_argument("--audio-slots", action="store_true")
     p.add_argument("--normalized-reconstruction", action="store_true")
     p.add_argument("--independent-codecs", action="store_true")
     p.add_argument("--native-codec", action="store_true")
+    p.add_argument("--layerwise-condition", action="store_true",
+                   help="Project the complete semantic condition independently for each DiT block")
+    p.add_argument("--latent-samples", type=int, default=0,
+                   help="Stratified time draws per visual block for latent-only FM")
+    p.add_argument("--uniform-prob", type=float, default=0.0,
+                   help="Uniform component probability in the logit-normal time mixture")
     p.add_argument("--resume", action="store_true")
     launch(p.parse_args())

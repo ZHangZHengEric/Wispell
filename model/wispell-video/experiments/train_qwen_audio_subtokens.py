@@ -23,7 +23,23 @@ def main():
     g.add_argument("--test", action="store_true")
     g.add_argument("--generate-only", action="store_true")
     p.add_argument("--benchmark", action="store_true")
+    p.add_argument(
+        "--grouped", action="store_true", help="28-layer group-causal attention"
+    )
+    p.add_argument("--checkpoint-layers", type=int, default=0)
+    p.add_argument("--check-every", type=int, default=64)
+    p.add_argument(
+        "--kv-only",
+        action="store_true",
+        help="Scheme B: only group leaders update in 12 global layers",
+    )
     args = p.parse_args()
+    if args.kv_only:
+        args.grouped = True
+        if args.out == "slots":
+            args.out = "grouped_b"
+    if args.grouped and args.out == "slots":
+        args.out = "grouped"
     if args.benchmark and not args.generate_only:
         p.error("--benchmark requires --generate-only")
     torch.manual_seed(1891)
@@ -50,6 +66,8 @@ def main():
         q.resize_token_embeddings(len(tok))
     audio = AudioSubtokens(q.config.hidden_size).cuda()
     b = len(prompts)
+    if args.grouped:
+        del audio.query
     if args.generate_only:
         state = torch.load(
             root / "last.pt", map_location="cpu", weights_only=True, mmap=True
@@ -72,10 +90,27 @@ def main():
     prompt = [torch.tensor(s + [start], device="cuda") for s in prompts]
     allowed = torch.tensor([frame, end], device="cuda")
 
+    if args.grouped:
+        from qwen_grouped_attention import GroupedQwen
+
+        grouped = GroupedQwen(
+            q.model, audio, args.checkpoint_layers, kv_only=args.kv_only
+        )
+
+    def grouped_text():
+        return torch.tensor(
+            [[tok.eos_token_id] * (max(lens) - len(s)) + s + [start] for s in prompts],
+            device="cuda",
+        )
+
     def stop(h):
         return F.linear(h, q.lm_head.weight[allowed]).float()
 
     def forward(ids):
+        if args.grouped:
+            h = grouped.run(grouped_text(), pos + 1, ids)
+            z = h[:, max(lens) :]
+            return q.lm_head(h[:, max(lens) - 1]).float(), stop(z), audio.out(z).float()
         x, local = audio.frame_inputs(q.model, ids)
         seq = torch.stack(
             [
@@ -95,6 +130,9 @@ def main():
         )
 
     def advance(ids, past, mask):
+        if args.grouped:
+            h = grouped.run(None, pos + 1, ids[:, -1:], cache=past)
+            return audio.out(h).float(), stop(h), past
         summary, local = audio.frame_inputs(q.model, ids[:, -audio.window :])
         y = q.model(
             inputs_embeds=summary[:, -1:],
@@ -111,6 +149,13 @@ def main():
 
     @torch.no_grad()
     def prefix():
+        if args.grouped:
+            cache = {}
+            h = grouped.run(
+                grouped_text(), pos + 1, cache=cache, capacity=max(lens) + 1 + 4 * 900
+            )
+            starts = q.lm_head(h[:, -2]).argmax(-1)
+            return audio.out(h[:, -1:]).float(), stop(h[:, -1:]), cache, None, starts
         ids = torch.tensor(
             [[tok.eos_token_id] * (max(lens) - len(s)) + s for s in prompts],
             device="cuda",
@@ -125,7 +170,7 @@ def main():
             use_cache=True,
         )
         starts = q.lm_head(r.last_hidden_state[:, -1]).argmax(-1)
-        mask = F.pad(mask, (0, 1), value=1)
+        mask = F.pad(mask, (0, 1), value=1) if mask is not None else None
         r = q.model(
             input_ids=torch.full_like(pos[:, None], start),
             attention_mask=mask,
@@ -155,7 +200,7 @@ def main():
                     flag, s[:, j : j + 1], atol=0.002, rtol=0.002
                 )
                 if j < 8:
-                    mask = F.pad(mask, (0, 1), value=1)
+                    mask = F.pad(mask, (0, 1), value=1) if mask is not None else None
                     pred, flag, past = advance(a[:, : j + 1], past, mask)
         forward(a)[2][:, 1:].square().mean().backward()
         grad = audio.codes.weight.grad.view(4, 1024, -1).norm(dim=(1, 2))
@@ -184,7 +229,7 @@ def main():
             if j == 0:
                 torch.cuda.synchronize()
                 first_ms = (time.perf_counter() - begin) * 1000
-            mask = F.pad(mask, (0, 1), value=1)
+            mask = F.pad(mask, (0, 1), value=1) if mask is not None else None
             y, flag, past = advance(hist[:, : j + 1], past, mask)
         torch.cuda.synchronize()
         elapsed_s = time.perf_counter() - begin
@@ -212,6 +257,7 @@ def main():
         if args.generate_only:
             print("generated lengths", lengths.tolist())
             return
+        print("start", starts.tolist(), start, "elapsed", elapsed_s)
         print(
             "free",
             step,
@@ -222,6 +268,11 @@ def main():
             ],
         )
         q.train()
+        return bool(
+            (starts == start).all()
+            and (lengths == t).all()
+            and torch.equal(hist[:, :t], codes)
+        )
 
     if args.generate_only:
         if args.benchmark:
@@ -275,7 +326,7 @@ def main():
         loss.backward()
         gn = torch.nn.utils.clip_grad_norm_(params, 1.0)
         opt.step()
-        if i <= 5 or i % 64 == 0:
+        if i <= 5 or i % 32 == 0:
             print(
                 i,
                 float(ce.detach()),
@@ -286,13 +337,27 @@ def main():
                 round(torch.cuda.max_memory_allocated() / 1e9, 2),
             )
             assert torch.isfinite(loss)
-        if i in {512, 2048, args.steps}:
-            torch.save(
-                dict(q=q.state_dict(), audio=audio.state_dict(), step=i),
-                root / "tmp.pt",
-            )
-            os.replace(root / "tmp.pt", root / "last.pt")
-            generate(i)
+        if args.grouped and i % args.check_every == 0 and i != args.steps:
+            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
+                text, ctrl, preds = forward(codes)
+                ok = (
+                    (text.argmax(-1) == start).all()
+                    & (ctrl.argmax(-1) == flags).all()
+                    & (preds[:, :t].reshape(b, t, 4, -1).argmax(-1) == codes).all()
+                )
+            print("exact teacher", i, bool(ok))
+            if not ok:
+                continue
+        elif i != args.steps and (args.grouped or i not in {512, 2048}):
+            continue
+        torch.save(
+            dict(q=q.state_dict(), audio=audio.state_dict(), step=i),
+            root / "tmp.pt",
+        )
+        os.replace(root / "tmp.pt", root / "last.pt")
+        if generate(i) and args.grouped:
+            print("exact free; stopped at", i)
+            break
 
 
 if __name__ == "__main__":
