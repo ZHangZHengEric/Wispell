@@ -23,6 +23,33 @@ class WispellMoeTest(unittest.TestCase):
         self.moe = upcycle_dense(self.dense, num_experts=4).eval()
         self.ids = torch.randint(0, config.vocab_size, (2, 16))
 
+    def test_group_standardized_dispatch_and_reload(self):
+        register_moe()
+        cfg = WispellMoeConfig(**self.dense.config.to_dict(), num_experts=8,
+                               num_expert_groups=2, router_standardize_from=1)
+        model = AutoModelForCausalLM.from_config(cfg)
+        self.assertFalse(model.model.layers[0].mlp.standardize)
+        layer = model.model.layers[1].mlp
+        self.assertTrue(layer.standardize)
+        layer.expert_bias_steps.copy_(torch.tensor([20, -20, 10, 0, 5, 0, -5, 0]))
+        x = torch.randn(2, 16, cfg.hidden_size)
+        output, (scores, _, routes) = layer(x)
+        groups = scores.reshape(-1, 2, 4)
+        var, mean = torch.var_mean(groups, dim=-1, correction=0, keepdim=True)
+        z = (groups - mean) / (var + 1e-5).sqrt()
+        expected = (z + layer.expert_bias_steps.view(2, 4) * .001).argmax(-1)
+        torch.testing.assert_close(routes, expected + torch.tensor([0, 4]))
+        output.square().mean().backward()
+        self.assertGreater(layer.gate.weight.grad.norm().item(), 0)
+        self.assertTrue(torch.isfinite(layer(torch.zeros_like(x))[0]).all())
+        model.update_expert_bias(torch.ones(3, 8, dtype=torch.long))
+        self.assertLess(layer.expert_bias_steps.view(2, 4).sum(1).abs().max().item(), 4)
+        with tempfile.TemporaryDirectory() as folder:
+            model.save_pretrained(folder)
+            saved = AutoModelForCausalLM.from_pretrained(folder)
+            self.assertTrue(saved.model.layers[1].mlp.standardize)
+            torch.testing.assert_close(saved.model.layers[1].mlp(x)[1][2], routes)
+
     def test_legacy_auto_load_and_resave(self):
         register_moe()
         with tempfile.TemporaryDirectory() as folder:

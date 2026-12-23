@@ -21,7 +21,8 @@ from transformers.utils.generic import OutputRecorder, can_return_tuple
 class WispellMoeConfig(Qwen3Config):
     model_type = "wispell_moe"
 
-    def __init__(self, num_experts=10, num_expert_groups=1, router_bias_update_rate=0.001, dense_prefix_layers=0, **kwargs):
+    def __init__(self, num_experts=10, num_expert_groups=1, router_bias_update_rate=0.001,
+                 dense_prefix_layers=0, router_standardize_from=None, **kwargs):
         super().__init__(**kwargs)
         if type(num_experts) is not int or num_experts < 2:
             raise ValueError("num_experts must be an integer of at least two")
@@ -39,6 +40,12 @@ class WispellMoeConfig(Qwen3Config):
         self.num_experts = num_experts
         self.num_expert_groups = num_expert_groups
         self.router_bias_update_rate = router_bias_update_rate
+        if router_standardize_from is not None and (
+            type(router_standardize_from) is not int
+            or not dense_prefix_layers <= router_standardize_from < self.num_hidden_layers
+        ):
+            raise ValueError("router_standardize_from must be a zero-based routed layer index")
+        self.router_standardize_from = router_standardize_from
 
 
 class RoutedMLP(nn.Module):
@@ -54,6 +61,7 @@ class RoutedMLP(nn.Module):
         # Integer steps keep the balance state exact when the model is cast to BF16.
         self.register_buffer("expert_bias_steps", torch.zeros(config.num_experts, dtype=torch.long))
         self.bias_update_rate = config.router_bias_update_rate
+        self.standardize = False
 
     def forward(self, hidden_states):
         flat = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -62,7 +70,13 @@ class RoutedMLP(nn.Module):
             affinity = scores.sigmoid()
         expert_count = len(self.experts)
         grouped_scores = scores.reshape(-1, self.groups, self.experts_per_group)
-        corrected = affinity + self.expert_bias_steps * self.bias_update_rate
+        if self.standardize:
+            # Only dispatch changes. Keep the original straight-through gradient.
+            with torch.no_grad(), torch.autocast(device_type=flat.device.type, enabled=False):
+                ranked = F.layer_norm(grouped_scores, (self.experts_per_group,), eps=1e-5)
+                corrected = ranked.flatten(1) + self.expert_bias_steps * self.bias_update_rate
+        else:
+            corrected = affinity + self.expert_bias_steps * self.bias_update_rate
         offsets = torch.arange(self.groups, device=flat.device) * self.experts_per_group
         natural = grouped_scores.argmax(dim=-1) + offsets
         dispatched = corrected.reshape_as(grouped_scores).argmax(dim=-1) + offsets
@@ -104,6 +118,8 @@ class WispellMoeDecoderLayer(Qwen3DecoderLayer):
         super().__init__(config, layer_idx)
         if layer_idx >= config.dense_prefix_layers:
             self.mlp = RoutedMLP(config)
+            start = config.router_standardize_from
+            self.mlp.standardize = start is not None and layer_idx >= start
 
     def forward(self, hidden_states, **attention_inputs):
         attention, _ = self.self_attn(
@@ -205,6 +221,10 @@ class WispellMoeForCausalLM(Qwen3ForCausalLM):
             directions = (dispatched_counts.sum(dim=-1, keepdim=True) - experts * dispatched_counts).sign()
             for layer, direction in zip(self.model.layers[self.config.dense_prefix_layers:], directions, strict=True):
                 layer.mlp.expert_bias_steps.add_(direction)
+                if layer.mlp.standardize:
+                    # A common integer offset leaves every within-group margin intact.
+                    steps = layer.mlp.expert_bias_steps.view(layer.mlp.groups, -1)
+                    steps.sub_(steps.sum(1, keepdim=True).div(steps.size(1), rounding_mode="trunc"))
 
     def take_route_counts(self):
         counts, self._route_counts = self._route_counts, None
