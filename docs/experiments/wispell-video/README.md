@@ -1,5 +1,7 @@
 # Wispell Video 实验记录
 
+**[音频 Tokenizer · Direct Mel 梯度与码本坍塌](audio-encoder-mel.md)** · [三组前 500 步指标](audio-encoder-mel.tsv) · [因果训练、残差 Flow 与诊断](../../../model/wispell-video/experiments/audio_flow_causal.md)
+
 **[音频生成基线 · Qwen3 独立子 token 与三首歌过拟合](audio-subtokens.md)**
 
 **[当前 Omni V2 基线、启动命令与实验对照](omni-v2.md)**

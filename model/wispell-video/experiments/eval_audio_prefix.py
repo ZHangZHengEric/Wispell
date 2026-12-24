@@ -16,21 +16,19 @@ def decode_batch(m, ids, counts, noise, steps=8, start=0.):
             raise ValueError("shifted starts only implemented for causal tokenizer")
         return torch.cat([m.decode(ids[i:i+1, :, :k], steps, noise[i:i+1])
                           for i, k in enumerate(counts.tolist())])
+    direct_cache = [] if m.direct_same_layer else None
     frames = []
-    memory = noise.new_zeros(len(ids), 0, 32, 134)
+    memory = noise.new_zeros(len(ids), 0, 32, m.memory_dim)
     keep = counts[:, None]
     for i in range(ids.size(1)):
         prefix = ids[:, i:i+1]
         q = m.encoder.fsq.unpack(prefix)
         x = noise[:, i:i+1]
-        mem = torch.cat([memory, noise.new_zeros(len(ids), 1, 32, 134)], 1)
+        mem = torch.cat([memory, noise.new_zeros(len(ids), 1, 32, m.memory_dim)], 1)
         seg = ids.new_zeros(mem.shape[:2])
-        for j in range(steps):
-            dt = (1 - start) / steps
-            t = x.new_full(keep.shape, start + j * dt)
-            x = x + m.velocity(x, t, q, keep, mem, seg, prefix) * dt
+        x = m.sample_latent(x, q, keep, mem, seg, prefix, steps, start, direct_cache=direct_cache)
         mem[:, -1:] = m.memory(x, q, keep)
-        memory = mem[:, 1-m.length:]
+        memory = mem[:, -m.history_blocks:]
         frames.append(x)
     return torch.cat(frames, 1)
 
@@ -77,13 +75,21 @@ def main():
         ck = torch.load(path,map_location="cpu",weights_only=True)
         embed = "flow.id_embedding.weight" in ck["model"]
         seq = ck["config"].get("sequence", 1)
-        m = (CausalAudioTokenizer(seq, embed, "deterministic_marker" in ck["model"])
+        residual = ck["config"].get("residual64", False)
+        m = (CausalAudioTokenizer(seq, embed, residual or "deterministic_marker" in ck["model"],
+                                  slots=64 if residual else 32, residual=residual,
+                                  residual_scale=ck["config"].get("residual_scale", "none"),
+                                  history_blocks=ck["config"].get("history_blocks"),
+                                  direct_same_layer=ck["config"].get("direct_same_layer", False),
+                                  flow_shape=ck["config"].get("flow_shape"),
+                                  large120=ck["config"].get("large120", False),
+                                  isolate_flow=ck["config"].get("isolate_flow", False))
              if seq > 1 else AudioFlowTokenizer(embed))
         m.load_state_dict(ck["model"])
         m.cuda().eval()
         ids = m.encode(z)
         results = dict(step=ck["step"], columns=["snr","si_snr","log_mel","rms_ratio"])
-        rates = list(range(1, 33)) if a.sweep else ck["config"].get("rates", [4, 8, 16, 32])
+        rates = list(range(1, 65 if residual else 33)) if a.sweep else ck["config"].get("rates", [4, 8, 16, 32])
         if seq > 1:
             noises = torch.cat([torch.randn(z.shape, device="cuda",
                                 generator=torch.Generator(device="cuda").manual_seed(seed))
@@ -95,7 +101,7 @@ def main():
                                        noises.repeat(len(ks),1,1,1))
                 for k, latent in zip(ks, samples.chunk(len(ks))):
                     w = c.decode(c.stats.restore(latent))[0]
-                    if k in (1,2,4,8,16,32):
+                    if k in (1,2,4,8,16,32,64):
                         save(f"{name}-{k}", w[:len(x)])
                     metrics = torch.stack([measure(row) for row in w.chunk(3)])
                     results[k] = metrics.tolist()

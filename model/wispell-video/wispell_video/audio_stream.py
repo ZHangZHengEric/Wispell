@@ -28,8 +28,8 @@ class AudioStream:
     @torch.no_grad()
     def encode(self, token, samples, k):
         self.check(token)
-        if samples.shape != (1, 4000) or not 1 <= k <= 32:
-            raise ValueError("expected one block and 1..32 slots")
+        if samples.shape != (1, 4000) or not 1 <= k <= self.model.slots:
+            raise ValueError("expected one block and a valid prefix length")
         z, state = self.codec.encode(samples, self.encoder_state)
         z = self.codec.stats.normalize(z)
         e = self.model.encoder
@@ -46,7 +46,7 @@ class AudioStream:
         for layer in e.blocks[1:]:
             h = layer(h, e.mask)
         ids = e.fsq(e.out(h[:, 32:]))[0]
-        self.encoder_history = mem[:, 1 - self.model.length :]
+        self.encoder_history = mem[:, -self.model.history_blocks :]
         self.encoder_state = state
         return ids[:, :k]
 

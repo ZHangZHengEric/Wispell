@@ -2,6 +2,58 @@ import torch
 from wispell_video.causal_audio import CausalAudioTokenizer, MusicMarkers
 
 
+def test_residual64():
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=64, residual=True)
+    z = torch.randn(1, 4, 32, 128)
+    seg = torch.tensor([[0, 0, 1, 1]])
+    keep = torch.tensor([[1, 32, 33, 64]])
+    eps = torch.randn_like(z)
+    ids = m.encode(z, segments=seg)
+    assert ids.shape == (1, 4, 64)
+    for steps in (0, 2):
+        full = m.decode(ids, steps, eps, seg)
+        reset = m.decode(ids[:, 2:], steps, eps[:, 2:])
+        torch.testing.assert_close(full[:, 2:], reset, atol=1e-5, rtol=1e-4)
+    for det in (False, True):
+        m.zero_grad(set_to_none=True)
+        mask = torch.full_like(seg, det, dtype=torch.bool)
+        err, _, pred = m(z, keep, torch.rand(1, 4), eps, seg, mask, endpoint=True)
+        (err.mean() + pred.square().mean()).backward()
+        assert m.encoder.out[1].weight.grad.norm() > 0
+        assert bool(m.direct.velocity.weight.grad.norm() > 0) == det
+        assert bool(m.flow.velocity.weight.grad.norm() > 0) != det
+
+
+def test_dual_history_sparse_queries_and_gradients():
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=64, residual=True)
+    z = torch.randn(2, 8, 32, 128)
+    seg = torch.tensor([[0]*5 + [1]*3, [1]*8])
+    k = torch.full_like(seg, 64)
+    t, eps = torch.rand(2, 8), torch.randn_like(z)
+    pos = torch.tensor([[4, 6], [2, 7]])
+    ix = torch.arange(2)[:, None], pos
+    with torch.no_grad():
+        _, q = m.quantize(z, seg)
+        mem = m.memory(z, q, k)
+        full = m.velocity(z, t, q, k, mem, seg)
+        sparse = m.velocity(z[ix], t[ix], q[ix], k[ix], mem, seg, positions=pos)
+        torch.testing.assert_close(full[ix], sparse, atol=1e-5, rtol=1e-4)
+    for det in (False, True):
+        m.zero_grad(set_to_none=True)
+        _, direct, flow = m(z, k, t, eps, seg, flow_indices=(pos, pos - 1))
+        if det:
+            loss = sum((y-z).square().mean() for y in direct)
+        else:
+            loss = sum(err.mean() + y.square().mean() for err, y in flow)
+        loss.backward()
+        for module in (m.encoder, m.enc_read, m.direct, m.direct_read):
+            assert any(p.grad is not None and p.grad.norm() > 0 for p in module.parameters()) == det
+        for module in (m.flow, m.dec_read, m.base_condition):
+            assert any(p.grad is not None and p.grad.norm() > 0 for p in module.parameters()) != det
+
+
 def test_stream():
     torch.manual_seed(88)
     m = CausalAudioTokenizer(128)
@@ -68,3 +120,119 @@ def test_control_reset(tmp_path):
             )
         stream.control(markers.end)
         assert stream.decoder_history is None and stream.encoder_state is None
+
+
+def test_large120_isolated_flow():
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=64, residual=True,
+                             large120=True, isolate_flow=True)
+    assert len(m.encoder.blocks) == 6 and m.encoder.inp.out_features == 512
+    assert len(m.direct.blocks) - 1 == 7 and m.direct.code.out_features == 512
+    assert len(m.flow.blocks) - 1 == 11 and m.flow.code.out_features == 768
+    z = torch.randn(1, 4, 32, 128)
+    seg = torch.tensor([[0, 0, 1, 1]])
+    keep = torch.tensor([[1, 4, 16, 64]])
+    eps = torch.randn_like(z)
+    for direct in (False, True):
+        m.zero_grad(set_to_none=True)
+        mask = torch.full_like(seg, direct, dtype=torch.bool)
+        err, ids, pred = m(z, keep, torch.rand(1, 4), eps, seg, mask, endpoint=True)
+        (err.mean() + pred.square().mean()).backward()
+        for group, expected in (([m.encoder, m.enc_read, m.direct, m.direct_read], direct),
+                                ([m.flow, m.dec_read, m.base_condition], not direct)):
+            for module in group:
+                assert any(p.grad is not None and p.grad.norm() > 0 for p in module.parameters()) == expected
+    torch.testing.assert_close(m.decode(ids, 2, eps, seg)[:, 2:],
+                               m.decode(ids[:, 2:], 2, eps[:, 2:]), atol=2e-5, rtol=1e-4)
+
+
+def test_audio_chart_groups():
+    from audio_dual_history import accumulate_observed, by_prefix
+    from audio_dual_charts import History, Lines
+    import json
+
+    totals = torch.zeros(2, 2, 64, 3)
+    seg = torch.tensor([[1, 1, 2, 2, 2]])
+    valid = torch.tensor([[True, True, True, True, False]])
+    keep = torch.tensor([[1, 4, 8, 64, 64]])
+    direct = torch.tensor([[True, False, False, True, True]])
+    err = torch.tensor([[1., 2., 3., 4., 100.]], requires_grad=True)
+    for delta in (0, 2):
+        accumulate_observed(totals, keep, valid, seg, direct, err+delta, err*2)
+    assert not totals.requires_grad and totals[..., 0].sum() == 8
+    data = by_prefix(totals)
+    assert data['local_det_mse'][0] == 2 and data['local_det_mse'][1] is None
+    assert data['context_flow_mse'][3] == 3 and data['local_flow_mel'][7] == 6
+    assert data['context_det_mse'][63] == 5
+    h = History()
+    h.update({'prefix': data}, 101)
+    assert len(h.charts) == 8
+    chart = json.loads(Lines(h.charts['loss/context_det_mse']).dump_options())
+    assert [s['name'] for s in chart['series']] == '1 2 4 8 16 32 64'.split()
+    assert chart['series'][-1]['data'] == [[101, 5]]
+
+
+def test_swanlab_direction_labels():
+    from audio_dual_charts import metric_label
+
+    assert metric_label("panel_snr/flow8").endswith("↑ dB")
+    assert metric_label("loss/context_det_mse").endswith("↓")
+    assert metric_label("flow/gain_8_vs_4").endswith("↑ (>0)")
+    assert metric_label("flow/win_8_vs_1").endswith("↑ (>0.5)")
+    assert metric_label("flow/target_drift").endswith("↓ 更稳定")
+    assert metric_label("flow/seed_sensitivity").endswith("[观察]")
+    assert metric_label("train/lr").endswith("[观察]")
+
+
+@torch.no_grad()
+def test_history_window():
+    torch.manual_seed(72)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=64, residual=True, history_blocks=16)
+    assert m.length == 128
+    seg = torch.zeros(1, 18, dtype=torch.long)
+    for read in (m.enc_read, m.direct_read, m.dec_read):
+        x = torch.randn(1, 18, 3, read.q[1].in_features)
+        mem = torch.randn(1, 18, 3, read.kv.in_features)
+        y = read(x, mem, seg)
+        mem[:, 0] += 10
+        changed = read(x, mem, seg)
+        torch.testing.assert_close(changed[:, 17], y[:, 17])
+        assert not torch.allclose(changed[:, 16], y[:, 16])
+        reset = seg.clone()
+        reset[:, -1] = 1
+        torch.testing.assert_close(read(x, mem, reset)[:, -1], x[:, -1])
+    ids = torch.randint(8192, (1, 18, 64))
+    noise = torch.randn(1, 18, 32, 128)
+    history = None
+    for i in range(18):
+        _, history = m.decode_block(ids[:, i], noise[:, i], 1, history)
+        assert history.shape[1] == min(i + 1, 16)
+
+
+def test_decoder_only_mel(decoder_only=True):
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=64, residual=True,
+                             isolate_flow=True, history_blocks=16)
+    z = torch.randn(1, 4, 32, 128)
+    seg = torch.zeros(1, 4, dtype=torch.long)
+    det = torch.tensor([[True, False, True, False]])
+    args = (z, torch.tensor([[1, 4, 16, 64]]), torch.rand(1, 4), torch.randn_like(z), seg, det)
+    err, _, y = m(*args, endpoint=True, decoder_only_mel=decoder_only)
+    with torch.no_grad():
+        old, _, old_y = m(*args, endpoint=True)
+        torch.testing.assert_close(y, old_y)
+        torch.testing.assert_close(err, old)
+    from train_audio_flow import ContinuousAudioCodec, MultiMel
+    codec = ContinuousAudioCodec().requires_grad_(False).eval()
+    wave = codec.decode(y.reshape(-1, 1, 32, 128))[0].reshape(-1, 4000)
+    mel = MultiMel()(wave, torch.randn_like(wave)).reshape_as(err)
+    for loss, expected in [(err[det].mean(), (True, True, False)),
+                           (mel[det].mean(), (not decoder_only, True, False)),
+                           (err[~det].mean(), (False, False, True)),
+                           (mel[~det].mean(), (False, False, True))]:
+        m.zero_grad(set_to_none=True)
+        loss.backward(retain_graph=True)
+        for parts, want in zip(((m.encoder, m.enc_read), (m.direct, m.direct_read),
+                                (m.flow, m.dec_read, m.base_condition)), expected):
+            assert any(p.grad is not None and p.grad.abs().max() > 0
+                       for part in parts for p in part.parameters()) == want

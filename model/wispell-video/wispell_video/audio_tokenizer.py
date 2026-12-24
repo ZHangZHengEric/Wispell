@@ -54,17 +54,17 @@ class Block(nn.Module):
 
 
 class PrefixEncoder(nn.Module):
-    def __init__(self, d=384):
+    def __init__(self, d=384, slots=32, depth=3):
         super().__init__()
         self.inp = nn.Linear(128, d)
         self.pos = nn.Parameter(torch.randn(1, 32, d) * 0.12)
-        self.queries = nn.Parameter(torch.randn(1, 32, d) * 0.12)
-        self.blocks = nn.ModuleList(Block(d) for _ in range(3))
+        self.queries = nn.Parameter(torch.randn(1, slots, d) * 0.12)
+        self.blocks = nn.ModuleList(Block(d) for _ in range(depth))
         self.out = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 5))
         self.fsq = FSQ()
-        mask = torch.ones(64, 64, dtype=torch.bool)
+        mask = torch.ones(32 + slots, 32 + slots, dtype=torch.bool)
         mask[:32, 32:] = False
-        mask[32:, 32:] = torch.ones(32, 32, dtype=torch.bool).tril()
+        mask[32:, 32:] = torch.ones(slots, slots, dtype=torch.bool).tril()
         self.register_buffer("mask", mask, persistent=False)
 
     def forward(self, z):
@@ -154,11 +154,11 @@ class WispellAudioTokenizer(nn.Module):
 class FullLatentFlow(nn.Module):
     """Generate all 32 acoustic positions, with no direct latent or residual branch."""
 
-    def __init__(self, d=512, depth=8):
+    def __init__(self, d=512, depth=8, slots=32):
         super().__init__()
         self.code = nn.Linear(5, d)
         self.noisy = nn.Linear(128, d)
-        self.pos = nn.Parameter(torch.randn(1, 64, d) * 0.2)
+        self.pos = nn.Parameter(torch.randn(1, 32 + slots, d) * 0.2)
         self.blank = nn.Parameter(torch.zeros(1, 1, d))
         self.time = nn.Sequential(nn.Linear(128, d), nn.SiLU(), nn.Linear(d, d))
         self.register_buffer(
@@ -170,24 +170,24 @@ class FullLatentFlow(nn.Module):
     def forward(self, x, t, q, keep, ids=None):
         phase = t[:, None] * self.freq
         time = self.time(torch.cat([phase.sin(), phase.cos()], -1))
-        visible = torch.arange(32, device=x.device)[None, :] < keep[:, None]
+        visible = torch.arange(q.shape[1], device=x.device)[None, :] < keep[:, None]
         codes = self.code(q)
         if hasattr(self, "id_embedding"):
             codes = codes + self.id_embedding(ids)
         codes = torch.where(visible[..., None], codes, self.blank)
         h = torch.cat([codes, self.noisy(x)], 1) + self.pos + time[:, None]
-        return self.velocity(self.blocks(h)[:, 32:]).float()
+        return self.velocity(self.blocks(h)[:, -32:]).float()
 
 
 class AudioFlowTokenizer(nn.Module):
     """6 Hz, one shared FSQ alphabet. Only integer prefixes enter inference."""
 
-    def __init__(self, id_embedding=False):
+    def __init__(self, id_embedding=False, slots=32, depth=8, *, encoder_width=384, encoder_depth=3, flow_width=512):
         super().__init__()
-        self.encoder = PrefixEncoder()
-        self.flow = FullLatentFlow()
+        self.encoder = PrefixEncoder(d=encoder_width, slots=slots, depth=encoder_depth)
+        self.flow = FullLatentFlow(d=flow_width, depth=depth, slots=slots)
         if id_embedding:
-            self.flow.id_embedding = nn.Embedding(8192, 512)
+            self.flow.id_embedding = nn.Embedding(8192, flow_width)
             nn.init.normal_(self.flow.id_embedding.weight, std=0.1)
 
     def forward(self, z, keep, t, eps, endpoint=False):
