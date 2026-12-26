@@ -28,6 +28,21 @@ def atomic_save(obj, path):
     tmp.replace(path)
 
 
+@torch.no_grad()
+def attention_stats(block, packed):
+    """First eight blocks per layer. Measure input scale and effective attention."""
+    from wispell_video.audio_tokenizer import normalize_qk
+    q, k, _ = packed[:8].float().unflatten(-1, (3, -1, 64)).permute(2, 0, 3, 1, 4)
+    qr, kr = q.square().mean().sqrt(), k.square().mean().sqrt()
+    if block.qk_norm:
+        q, k = normalize_qk(q, k)
+    logits = (q @ k.transpose(-2, -1)) / 8
+    abs_scores = logits.abs().flatten()
+    p99 = abs_scores.kthvalue(max(1, int(abs_scores.numel() * .99))).values
+    saturated = (logits.softmax(-1).amax(-1) > .999).float().mean()
+    return torch.stack((qr, kr, p99, saturated))
+
+
 def score(m, codec, mel, x, z, eps, k, ids, prev, extended=False):
     def wave(y):
         return codec.decode(codec.stats.restore(y))[0]
@@ -81,17 +96,35 @@ def score(m, codec, mel, x, z, eps, k, ids, prev, extended=False):
         for j in slices
     ])
 
-    def replay(codes):
+    def replay(codes, measure=False):
         y = start
         for i in range(8):
             t = z.new_full(keep.shape, i / 8)
-            y = y + torch.cat([
+            velocity = torch.cat([
                 m.velocity(y[j], t[j], codes[j], keep[j], mem[j], seg[j], base=direct[j])
                 for j in slices
-            ]) / 8
+            ])
+            if measure and i == 0:
+                row["flow/velocity_rms_t0"] = velocity.square().mean().sqrt()
+            y = y + velocity / 8
         return (direct + y).view_as(eps)
 
-    correct = replay(q)
+    # Observe the first t=0 call only, with no extra model evaluations.
+    stats = {}
+    def capture(block):
+        def hook(module, inputs, output):
+            if block not in stats:
+                stats[block] = attention_stats(block, output)
+        return hook
+    hooks = [b.qkv.register_forward_hook(capture(b)) for b in m.flow.blocks[:-1]]
+    try:
+        correct = replay(q, measure=True)
+    finally:
+        for handle in hooks:
+            handle.remove()
+    maxima = torch.stack(list(stats.values())).amax(0)
+    for key, value in zip(("raw_q_rms", "raw_k_rms", "logit_abs_p99", "saturation"), maxima):
+        row["flow/max_layer_" + key] = value
     wrong = replay(q.roll(1, 0))
     row["flow/replay_rmse"] = (pred - correct).square().mean().sqrt()
     row["flow/condition_gain"] = torch.stack(
@@ -184,7 +217,9 @@ def main():
                 residual=True,
                 large120=cfg.get("large120", False),
                 direct_same_layer=cfg.get("direct_same_layer", False),
+                flow_qk_norm=cfg.get("flow_qk_norm", False),
                 flow_shape=cfg.get("flow_shape", None),
+                flow_adaln=cfg.get("flow_adaln", False),
                 history_blocks=cfg.get("history_blocks", None),
                 isolate_flow=cfg.get("isolate_flow", False),
             ).eval()

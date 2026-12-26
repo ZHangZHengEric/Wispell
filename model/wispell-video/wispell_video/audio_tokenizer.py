@@ -27,10 +27,18 @@ class FSQ(nn.Module):
         return ids, 2 * ste / (self.levels - 1) - 1
 
 
+def normalize_qk(q, k):
+    """Per head, no learned gain. Keep SDPA inputs in their original dtype."""
+    def norm(x):
+        return F.rms_norm(x.float(), (x.size(-1),), eps=1e-6).to(x.dtype)
+    return norm(q), norm(k)
+
+
 class Block(nn.Module):
-    def __init__(self, d):
+    def __init__(self, d, *, qk_norm=False):
         super().__init__()
         self.norm = nn.LayerNorm(d)
+        self.qk_norm = qk_norm
         self.qkv = nn.Linear(d, d * 3)
         self.proj = nn.Linear(d, d)
         self.ff = nn.Sequential(
@@ -48,6 +56,8 @@ class Block(nn.Module):
             .permute(2, 0, 3, 1, 4)
             .unbind()
         )
+        if self.qk_norm:
+            q, k = normalize_qk(q, k)
         y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         x = x + self.proj(y.transpose(1, 2).reshape(b, n, d))
         return x + self.ff(x)
@@ -154,7 +164,7 @@ class WispellAudioTokenizer(nn.Module):
 class FullLatentFlow(nn.Module):
     """Generate all 32 acoustic positions, with no direct latent or residual branch."""
 
-    def __init__(self, d=512, depth=8, slots=32):
+    def __init__(self, d=512, depth=8, slots=32, *, qk_norm=False):
         super().__init__()
         self.code = nn.Linear(5, d)
         self.noisy = nn.Linear(128, d)
@@ -164,7 +174,7 @@ class FullLatentFlow(nn.Module):
         self.register_buffer(
             "freq", torch.logspace(0, 2, 64) * math.pi, persistent=False
         )
-        self.blocks = nn.Sequential(*(Block(d) for _ in range(depth)), nn.LayerNorm(d))
+        self.blocks = nn.Sequential(*(Block(d, qk_norm=qk_norm) for _ in range(depth)), nn.LayerNorm(d))
         self.velocity = nn.Linear(d, 128)
 
     def forward(self, x, t, q, keep, ids=None):
@@ -182,10 +192,10 @@ class FullLatentFlow(nn.Module):
 class AudioFlowTokenizer(nn.Module):
     """6 Hz, one shared FSQ alphabet. Only integer prefixes enter inference."""
 
-    def __init__(self, id_embedding=False, slots=32, depth=8, *, encoder_width=384, encoder_depth=3, flow_width=512):
+    def __init__(self, id_embedding=False, slots=32, depth=8, *, encoder_width=384, encoder_depth=3, flow_width=512, flow_qk_norm=False):
         super().__init__()
         self.encoder = PrefixEncoder(d=encoder_width, slots=slots, depth=encoder_depth)
-        self.flow = FullLatentFlow(d=flow_width, depth=depth, slots=slots)
+        self.flow = FullLatentFlow(d=flow_width, depth=depth, slots=slots, qk_norm=flow_qk_norm)
         if id_embedding:
             self.flow.id_embedding = nn.Embedding(8192, flow_width)
             nn.init.normal_(self.flow.id_embedding.weight, std=0.1)

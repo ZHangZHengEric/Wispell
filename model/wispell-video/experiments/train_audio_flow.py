@@ -19,6 +19,19 @@ from wispell_video.causal_audio import CausalAudioTokenizer, MusicMarkers
 from wispell_video.continuous_codecs import ContinuousAudioCodec
 
 
+def residual_groups(model):
+    groups = [[], [], []]
+    for name, param in model.named_parameters():
+        for group, prefixes in zip(groups, (("encoder.", "enc_read."), ("direct.", "direct_read."),
+                                            ("flow.", "dec_read.", "base_condition."))):
+            if name.startswith(prefixes):
+                group.append(param)
+                break
+        else:
+            raise ValueError(f"unassigned residual parameter {name}")
+    return groups
+
+
 class MultiMel(torch.nn.Module):
     """Mean log-magnitude error, 24 kHz. One independent block per row."""
     def __init__(self):
@@ -118,6 +131,8 @@ def main():
     p.add_argument("--dual-history", action="store_true")
     p.add_argument("--residual64", action="store_true")
     p.add_argument("--direct-same-layer", action="store_true")
+    p.add_argument("--flow-qk-norm", action="store_true")
+    p.add_argument("--flow-peak-lr", type=float, help="Separate Flow schedule and per-module clipping")
     p.add_argument("--flow-shape", nargs=2, type=int, metavar=("WIDTH", "DEPTH"))
     p.add_argument("--large120", action="store_true")
     p.add_argument("--isolate-flow", action="store_true")
@@ -139,6 +154,13 @@ def main():
     p.add_argument("--resume-epoch", type=str)
     p.add_argument("--overfit-ref-clock", type=int, default=0,
                    help="Repeat three sweep references using the original blocks-per-epoch LR clock")
+    p.add_argument("--fixed-id-objective", choices=("mel", "mse"),
+                   help="Fork Direct from --resume-epoch, freeze encoder, keep fixed sequence resets and constant LR")
+    p.add_argument("--direct-resume-lr", type=float, help="First resumed LR, retaining the remaining cosine schedule")
+    p.add_argument("--direct-lr-scale", type=float, default=1.)
+    p.add_argument("--direct-grad-clip", type=float, default=1.)
+    p.add_argument("--direct-slots", choices=(64,128), type=int, default=64)
+    p.add_argument("--direct-from", help="Start a new Direct-only stage from a joint checkpoint")
     p.add_argument("--flow-only-from", help="Fork a Dual64 checkpoint into a fresh run")
     p.add_argument("--adaptive-det", action="store_true")
     p.add_argument("--det-weight", type=float, default=1.0)
@@ -150,7 +172,19 @@ def main():
     p.add_argument("--sweep-refs")
     p.add_argument("--monitor-gpu", action="store_true")
     p.add_argument("--residual-scale", choices=["none", "ema", "predict"], default="none")
+    p.add_argument("--fresh-flow-from", help="Freeze Direct128 and initialize only the residual Flow")
+    p.add_argument("--flow-adaln", action="store_true")
+    p.add_argument("--flow-ema", type=float, default=0.)
+    p.add_argument("--rollout-two", action="store_true")
+    p.add_argument("--flow-grad-clip", type=float, default=1.)
     a = p.parse_args()
+    if (a.flow_adaln or a.flow_ema) and (not a.fresh_flow_from or not 0 <= a.flow_ema < 1):
+        p.error("AdaLN/EMA require stage two and EMA decay in [0,1)")
+    stage2 = bool(a.fresh_flow_from)
+    if a.rollout_two and not (stage2 and a.schedule == "det" and not a.decoder_only_mel):
+        p.error("two-step training requires stage two with the det schedule")
+    if not 0 < a.flow_grad_clip < math.inf or (not stage2 and a.flow_grad_clip != 1):
+        p.error("Flow clip must be finite and positive in stage two")
     if (a.large120 or a.isolate_flow or a.direct_same_layer or a.flow_shape) and not a.residual64:
         p.error("large120 and flow isolation require residual64")
     scaled = a.residual_scale != "none"
@@ -173,9 +207,46 @@ def main():
         p.error("--decoder-only-mel requires isolated residual64 with Mel and det schedule")
     if a.flow_mel_weight is not None and not (observed and a.schedule == "det" and math.isfinite(a.flow_mel_weight) and a.flow_mel_weight >= 0):
         p.error("separate Flow Mel weight requires residual64 det with Mel and a nonnegative finite weight")
+    split_flow = a.flow_peak_lr is not None
+    if a.flow_qk_norm and not a.residual64:
+        p.error("Flow QK normalization requires residual64")
+    if split_flow and not (observed and a.isolate_flow and a.monitor_fsq and not scaled
+                           and math.isfinite(a.flow_peak_lr) and a.flow_peak_lr > 0):
+        p.error("Flow LR requires monitored isolated residual64 with Mel and no residual scaling")
+    direct_stage = bool(a.direct_from)
+    if not math.isfinite(a.direct_grad_clip) or a.direct_grad_clip <= 0 or (
+        a.direct_grad_clip != 1. and not direct_stage
+    ):
+        p.error("--direct-grad-clip needs a positive finite threshold in Direct training")
+    wide = a.direct_slots == 128
+    if stage2:
+        if not (wide and observed and a.isolate_flow and a.large120 and a.monitor_fsq
+                and a.flow_qk_norm and a.det_weight == 1 and a.reset_prob
+                and not any((direct_stage, split_flow, a.flow_only_from, a.sweep_refs,
+                             a.direct_same_layer, scaled, a.fixed_id_objective))):
+            p.error("fresh Flow requires frozen Direct128, residual with QK norm, and one LR")
+        from audio_flow_stage import init_flow_stage, shared_cache, assess
+        from audio_direct_stage import panels
+    if wide and not stage2 and (not direct_stage or a.fixed_id_objective):
+        p.error("128 slots require joint Encoder + Direct training")
+    split_direct = a.direct_lr_scale != 1.
+    if split_direct and not (wide and direct_stage and 0 < a.direct_lr_scale < 1):
+        p.error("Direct LR scaling requires the wide Direct stage and a factor in (0,1)")
+    fixed = a.fixed_id_objective
+    if fixed and not (direct_stage and a.direct_resume_lr and a.max_steps and a.reset_prob):
+        p.error("fixed IDs require a Direct checkpoint, LR, stop step and history resets")
+    if a.direct_resume_lr is not None and not (direct_stage and a.resume_epoch and
+            math.isfinite(a.direct_resume_lr) and a.direct_resume_lr > 0):
+        p.error("--direct-resume-lr needs a positive finite LR and a Direct epoch resume")
+    if direct_stage:
+        if not (observed and a.large120 and a.monitor_fsq and a.history_blocks and not any((
+            a.direct_same_layer, a.flow_qk_norm, split_flow, a.decoder_only_mel, a.flow_mel_weight,
+            a.flow_only_from, a.sweep_refs, scaled, a.flow_shape)) and a.rates == [1,2,4,8,16,32,64] + ([128] if wide else [])):
+            p.error("Direct stage requires plain large120 residual64 with Mel, FSQ monitoring and all power-of-two rates")
+        from audio_direct_stage import DirectStage, restore_stage, panels, evaluate_direct
     if observed:
         from audio_dual_history import accumulate_observed, by_prefix
-    slots = 64 if a.residual64 else 32
+    slots = a.direct_slots if a.residual64 else 32
     if a.residual64 and (a.sequence <= 1 or a.schedule != "det" or a.adaptive_det
                          or a.id_embedding or not a.prefix_mix):
         p.error("residual64 requires causal fixed det, prefix mix and no embedding")
@@ -215,6 +286,7 @@ def main():
         root.mkdir(parents=True, exist_ok=False)
     demo = None
     paired_cache = scaled and world == 1 and a.accum == 2
+    stream_cache = None
     if a.overfit_ref_clock:
         import soundfile as sf
         refs = [sf.read(Path(a.sweep_refs)/f"{i}-ref.wav", dtype="float32") for i in (1,2,3)]
@@ -223,7 +295,7 @@ def main():
         demo_x = torch.stack([torch.from_numpy(wave) for wave,_ in refs]).cuda()
         count = demo_x.numel() // 4000
     else:
-        if causal and not rank:
+        if causal and not rank and not direct_stage:
             # Exactly reproduce baseline rank 0's first intact probe.
             import copy
 
@@ -242,26 +314,30 @@ def main():
             span = 32 * max(1, 1040 // a.span)
             clips.items = [item for start in range(0,len(clips.items),span)
                            for parity in (0,1) for item in clips.items[start+parity:start+span:2]]
-        clips.items = clips.items[rank::world]
-        loader = DataLoader(
-            clips,
-            batch_size=max(1, 1040 // a.span),
-            num_workers=a.workers,
-            pin_memory=True,
-            prefetch_factor=2,
-        )
-        it = iter(loader)
+        stream_resume = (wide and a.resume_epoch and not fixed and set(clips.counts) == {"audio"})
+        if not stream_resume:
+            clips.items = clips.items[rank::world]
+            loader = DataLoader(
+                clips,
+                batch_size=max(1, 1040 // a.span),
+                num_workers=a.workers,
+                pin_memory=True,
+                prefetch_factor=2,
+            )
+            it = iter(loader)
     codec = ContinuousAudioCodec()
     codec.load_state_dict(
         torch.load(a.codec, map_location="cpu", weights_only=True)["model"]
     )
     codec.requires_grad_(False).eval().cuda()
-    if causal and (not rank or a.overfit_ref_clock):
+    if not direct_stage and causal and (not rank or a.overfit_ref_clock):
         demo_x = demo_x.cuda()
         demo = (codec.stats.normalize(codec.encode(demo_x)[0]), demo_x)
-    m = (CausalAudioTokenizer(length, a.id_embedding, a.schedule == "det", slots=slots, residual=a.residual64, residual_scale=a.residual_scale,
+    m = (DirectStage(length, a.history_blocks, slots) if direct_stage else
+         CausalAudioTokenizer(length, a.id_embedding, a.schedule == "det", slots=slots, residual=a.residual64, residual_scale=a.residual_scale,
                               large120=a.large120, isolate_flow=a.isolate_flow,
-                              direct_same_layer=a.direct_same_layer, flow_shape=a.flow_shape, history_blocks=a.history_blocks)
+                              direct_same_layer=a.direct_same_layer, flow_shape=a.flow_shape, history_blocks=a.history_blocks,
+                              flow_qk_norm=a.flow_qk_norm, flow_adaln=a.flow_adaln)
          if causal else AudioFlowTokenizer(a.id_embedding)).cuda()
     if causal:
         a.history_blocks = m.history_blocks
@@ -273,20 +349,50 @@ def main():
             if "deterministic_marker" not in name and not name.startswith("scale_head."):
                 h.update(param.detach().cpu().numpy().tobytes())
         print("shared init", h.hexdigest())
+    if stage2:
+        init_flow_stage(m, a)
+        m.flow_checkpoint_layers = 0 if a.flow_adaln else 6
     if a.flow_only_from:
         for name, param in m.named_parameters():
             param.requires_grad_(name.startswith(("flow.", "dec_read.", "base_condition.")))
+    if fixed:
+        m.encoder.requires_grad_(False).eval()
+        m.enc_read.requires_grad_(False).eval()
     ddp = DistributedDataParallel(m, device_ids=[rank])
     torch.manual_seed(a.seed + rank)
+    if stage2 or split_flow or a.dual_history:
+        groups = residual_groups(m)
+    params = ([{"params": groups[0] + groups[1]}, {"params": groups[2]}]
+              if split_flow else m.parameters())
+    if stage2:
+        params = groups[2]
+    if split_direct:
+        encoder_names = ("encoder.", "enc_read.")
+        enc_indices = [i for i,(k,v) in enumerate(m.named_parameters()) if k.startswith(encoder_names)]
+        dec_indices = [i for i,(k,v) in enumerate(m.named_parameters()) if not k.startswith(encoder_names)]
+        ordered = list(m.parameters())
+        params = [{"params":[ordered[i] for i in indices]} for indices in (enc_indices,dec_indices)]
     opt = torch.optim.AdamW(
-        m.parameters(), lr=3e-4, betas=(0.9, 0.99 if a.residual64 else 0.95), weight_decay=0.01, fused=True
+        params, lr=3e-4, betas=(0.9, 0.99 if a.residual64 else 0.95), weight_decay=0.01, fused=True
     )
+    if direct_stage and not a.resume_epoch:
+        if wide:
+            from audio_direct_stage import widen_direct
+            a.parent_step, a.parent_epoch = widen_direct(m, a.direct_from)
+        else:
+            a.parent_step, a.parent_epoch, a.peak_lr = restore_stage(m, opt, a.direct_from)
+        if not rank:
+            print("Direct-only fork",a.parent_step,a.parent_epoch,a.peak_lr)
     if a.overfit_ref_clock:
         warm = demo[0].reshape(count,4096)
         cold = codec.stats.normalize(codec.encode(demo_x.reshape(count,4000))[0]).reshape(count,4096)
         starts = (torch.arange(count, device="cuda") % 48 == 0)[:,None]
         cache = torch.cat([warm, starts, demo_x.reshape(count,4000), cold], dim=1).half()
         assert torch.isfinite(cache).all()
+    elif stage2:
+        cache = shared_cache(count)
+        if not rank:
+            print("cache", count, "blocks", clips.counts, "stage2", vars(a))
     else:
         path = Path("/dev/shm") / f"wispell-{os.getuid()}-{os.environ['MASTER_PORT']}.half"
         if not rank:
@@ -294,7 +400,7 @@ def main():
         dist.barrier()
         cache = torch.from_file(
             str(path), shared=True, size=count * (4096 + int(causal) + (4000 if mel else 0)
-                                                 + (4096 if a.reset_prob else 0)), dtype=torch.float16
+                                                 + (4096 if a.reset_prob and not wide else 0)), dtype=torch.float16
         ).reshape(count, -1)
         dist.barrier()
         if not rank:
@@ -304,8 +410,19 @@ def main():
     det_weight = 4.0 if a.adaptive_det else a.det_weight
     ema = None
     resume_fraction = 0.
+    flow_anchor = None
+    shadow = None
+    if a.flow_ema and not rank:
+        live = {k:v.detach() for k,v in m.named_parameters() if v.requires_grad}
+        shadow = {k:v.clone() for k,v in live.items()}
     if a.resume_epoch or a.flow_only_from:
         ck = torch.load(a.resume_epoch or a.flow_only_from, map_location="cpu", weights_only=True)
+        if ck["config"].get("flow_qk_norm", False) != a.flow_qk_norm:
+            raise ValueError("QK normalization differs from checkpoint, do not silently change Flow")
+        if (ck["config"].get("flow_peak_lr") is not None) != split_flow:
+            raise ValueError("Flow optimizer grouping differs from checkpoint")
+        if direct_stage:
+            a.parent_step, a.parent_epoch, a.peak_lr = (ck["config"][key] for key in ("parent_step", "parent_epoch", "peak_lr"))
         start_epoch = int(ck["epoch"])
         if a.flow_only_from:
             for key in ("dual_history", "batch", "accum", "seed", "sequence", "span", "reset_prob",
@@ -315,9 +432,45 @@ def main():
             resume_fraction = ck["epoch"] - start_epoch
             if not 0 < start_epoch < a.epochs or a.max_steps <= ck["step"] or world != 2:
                 raise ValueError("expected a two-rank fork and a later absolute stop step")
+        elif fixed:
+            resume_fraction = ck["epoch"] - start_epoch
+            if world != 2 or not 0 < start_epoch < a.epochs:
+                raise ValueError("fixed ID fork expects two ranks and a cached Direct checkpoint")
+        elif wide:
+            resume_fraction = ck["epoch"] - start_epoch
+            if not 0 < ck["epoch"] < a.epochs or world != (2 if stage2 else 4):
+                raise ValueError("expected a four-rank Direct128 checkpoint")
         elif not 0 < start_epoch == ck["epoch"] < a.epochs:
             raise ValueError("resume requires a completed epoch")
         step = ck["step"]
+        if stage2:
+            old = ck["config"]
+            for key in ("batch", "accum", "sequence", "span", "seed", "reset_prob",
+                        "codec", "manifests", "audio_set", "history_blocks", "mel_weight",
+                        "epochs", "warmup", "direct_slots", "flow_shape", "parent_step"):
+                if vars(a)[key] != old[key]:
+                    raise ValueError(f"Flow resume mismatch: {key}")
+            if step < a.warmup:
+                # Keep the last applied LR, then ramp to the revised peak.
+                flow_anchor = (step, ck["optimizer"]["param_groups"][0]["lr"])
+                print("Flow warmup anchor", flow_anchor, "peak", a.peak_lr, "at", a.warmup)
+        if direct_stage:
+            for key in ("batch","accum","sequence","span","seed","reset_prob","codec","manifests",
+                        "audio_set","history_blocks","det_weight","mel_weight","epochs","warmup"):
+                if vars(a)[key] != ck["config"][key]:
+                    raise ValueError(f"Direct resume mismatch: {key}")
+            if ck["config"].get("direct_slots",64) != slots:
+                raise ValueError("incompatible Direct slot count")
+            if a.max_steps and a.max_steps <= step:
+                raise ValueError("stop step must be after the checkpoint")
+            if a.direct_resume_lr is not None:
+                # At an epoch boundary anchor the first update to the requested rate.
+                if step < a.warmup:
+                    raise ValueError("cannot re-anchor during warmup")
+                a.peak_lr = a.direct_resume_lr / (0.1 + 0.9 * (1 + math.cos(math.pi * start_epoch / a.epochs)) / 2)
+                if not rank:
+                    print("Direct resume", step, "lr", ck["optimizer"]["param_groups"][0]["lr"],
+                          "->", a.direct_resume_lr, "stop", a.max_steps, flush=True)
         if (root/"metrics.jsonl").exists():
             with (root/"metrics.jsonl").open() as rows:
                 if any(json.loads(line)["step"] > step for line in rows):
@@ -333,15 +486,24 @@ def main():
             optim["state"].pop(removed)
             del state["flow.id_embedding.weight"]
         m.load_state_dict(state, strict=True)
+        if split_direct and len(optim["param_groups"]) == 1:
+            group, = optim["param_groups"]
+            optim["param_groups"] = [dict(group, params=[group["params"][i] for i in indices])
+                                     for indices in (enc_indices,dec_indices)]
+        if shadow is not None:
+            for name, tensor in shadow.items():
+                tensor.copy_(ck["flow_ema"][name])
         opt.load_state_dict(optim)
         for p in m.parameters():
+            if not p.requires_grad:
+                continue
             assert opt.state[p]["exp_avg"].shape == p.shape
         if a.adaptive_det and ck.get("det_ema") is not None:
             ema = ck["det_ema"].cuda()
             det_weight = ck["det_weight"]
         print("resuming", start_epoch, step, "adam states", len(opt.state))
         del ck, state, optim
-        torch.manual_seed(a.seed + rank + step)
+        torch.manual_seed(a.seed + rank + (0 if wide and not start_epoch else step))
     enc = [p for name,p in m.named_parameters() if name.startswith(("encoder.", "enc_read."))]
     if a.monitor_fsq:
         decoder = [p for name,p in m.named_parameters() if not name.startswith(("encoder.", "enc_read."))]
@@ -373,9 +535,18 @@ def main():
                                    else torch.cat((part[::2],part[1::2]))
                                    for part in order.split(capacity // length)])
             if epoch == start_epoch and resume_fraction:
-                start = round(resume_fraction * n)
-                order = order[start // length:]
-            for group in order.split(batch // length):
+                # The first epoch is shuffled chunk by chunk while the cache is filled.
+                if stop <= skip:
+                    return
+                if start < skip:
+                    order = order[(skip - start) // length:]
+                    start = skip
+            if stream_cache is not None:
+                pages = stream_cache.ready(order, length, 2 * capacity // length, codec, a.workers)
+                groups_iter = (group for page in pages for group in page.split(batch // length))
+            else:
+                groups_iter = order.split(batch // length)
+            for group in groups_iter:
                 rows = group[:, None] + torch.arange(length)
                 real = min(stop - start, batch)
                 start += real
@@ -391,8 +562,16 @@ def main():
                 latent = data[..., :4096]
                 if a.reset_prob:
                     starts[:, 0] = True
-                    starts |= torch.rand(starts.shape, device="cuda", generator=resets) < a.reset_prob
-                    latent = torch.where(starts.unsqueeze(-1), data[..., -4096:], latent)
+                    if fixed:
+                        starts |= reset_mask[indices].cuda()
+                    else:
+                        starts |= torch.rand(starts.shape, device="cuda", generator=resets) < a.reset_prob
+                    if wide:
+                        # The full warm+cold cache would exceed /dev/shm at 1000 h.
+                        cold = codec.encode(data[...,4097:8097][starts])[0]
+                        latent[starts] = codec.stats.normalize(cold).flatten(1).half().float()
+                    else:
+                        latent = torch.where(starts.unsqueeze(-1), data[..., -4096:], latent)
                 segment = markers.segments(markers.pack(starts))
                 yield (
                     latent.reshape(*take.shape, 32, 128),
@@ -414,7 +593,7 @@ def main():
     cache_complete = False
     def batches(epoch):
         nonlocal n, demo, cache_complete
-        if epoch:
+        if epoch or stream_cache is not None:
             yield from shuffled(0, n, epoch)
             return
         start = 0
@@ -440,7 +619,7 @@ def main():
                     data = torch.cat([data, starts.cuda().float().unsqueeze(-1)], -1)
                 if mel:
                     data = torch.cat([data, x.reshape(len(x), -1, 4000)], -1)
-                if a.reset_prob:
+                if a.reset_prob and not wide:
                     # Codec convolutional history spans <4000 samples and attention
                     # is block-local. Only the first block needs a cold encoding.
                     cold = codec.stats.normalize(codec.encode(x.reshape(-1, 4000))[0])
@@ -476,6 +655,7 @@ def main():
         torch.save(
             dict(
                 model=m.state_dict(),
+                flow_ema=shadow,
                 optimizer=opt.state_dict(),
                 epoch=progress,
                 step=step,
@@ -502,29 +682,102 @@ def main():
     if not rank and a.monitor_gpu:
         from audio_gpu_monitor import GpuMonitor
         monitor = GpuMonitor()
-    if a.dual_history:
-        direct_params = [p for name,p in m.named_parameters() if name.startswith(("direct.", "direct_read."))]
-        flow_params = [p for name,p in m.named_parameters() if name.startswith(("flow.", "dec_read.", "base_condition."))]
-        groups = [enc, direct_params, flow_params]
-        assert sum(map(len, groups)) == len(list(m.parameters()))
+    if direct_stage:
+        groups = [enc, decoder]
+        clip_count = torch.zeros(2, device="cuda")
+    if stage2 or split_flow or a.dual_history:
+        flow_params = groups[2]
         clip_count = torch.zeros(3, device="cuda")
+    if stage2 or direct_stage or split_flow or a.dual_history:
+        clip_limits = (1., a.direct_grad_clip) if direct_stage else (1., 1., a.flow_grad_clip)
+        clip_thresholds = torch.tensor(clip_limits, device="cuda")
+    if a.dual_history:
         window = torch.zeros(2, 2, 64, 3, device="cuda")
     if observed:
-        window = torch.zeros(2, 2, slots, 3, device="cuda")
+        window = torch.zeros(2, 2, slots, 4 if direct_stage else 3, device="cuda")
     capacity = batch * a.accum
     if a.overfit_ref_clock:
         n = a.overfit_ref_clock
         cache_complete = True
+    elif stream_resume:
+        from audio_flow_stage import StreamingLatents
+        n = count
+        stream_cache = StreamingLatents(clips, cache, world, rank, max(1, 1040 // a.span))
+        print("streaming cache on demand", n, "blocks", flush=True)
     elif start_epoch:
         for _ in batches(0):
             raise RuntimeError("unexpected training during cache rebuild")
         tic = time.monotonic()
-    skip = round(resume_fraction * n)
+    if fixed:
+        # Repeated sequences see identical contexts even after shuffling across ranks.
+        reset_mask = torch.rand(n, generator=torch.Generator().manual_seed(7301)) < a.reset_prob
+        import hashlib
+        audit = hashlib.sha256()
+        audit_parts = []
+    skip = round(resume_fraction * (n if start_epoch else count))
+    if wide and skip:
+        if skip % capacity or step != start_epoch * math.ceil(count/capacity) + skip // capacity:
+            raise ValueError("Direct128 block cursor and optimizer step disagree")
+        if not start_epoch:
+            # Advance random resets and prefix draws for previously consumed microbatches.
+            for _ in range(skip // batch):
+                shape = (a.batch // length, length)
+                torch.rand(shape, device="cuda", generator=resets)
+                torch.randint(20, shape, device="cuda")
+                torch.randint(1, slots+1, shape, device="cuda")
+                if stage2:
+                    # Replay time, noise and branch draws for the skipped batches.
+                    torch.rand(shape, device="cuda")
+                    torch.randn((*shape, 32, 128), device="cuda")
+                    torch.rand(shape, device="cuda")
+        print("Direct128 resume",step,"skip",skip,"lr scale",a.direct_lr_scale)
     if a.flow_only_from:
         if skip % capacity or step != start_epoch * math.ceil(n/capacity) + skip // capacity:
             raise ValueError("cache layout does not match checkpoint progress")
         print("Flow-only fork", step, "skip blocks", skip, "trainable",
               sum(p.numel() for p in m.parameters() if p.requires_grad))
+    if direct_stage:
+        if not rank:
+            samples = panels(a, codec, root)
+            if not a.resume_epoch or fixed:
+                baseline = evaluate_direct(m, codec, mel, samples, a.rates)
+                best_mel = sum(baseline["mel/validation"]) / len(a.rates)
+                progress = start_epoch + resume_fraction
+                save()
+                os.link(root / "latest.pt", root / "best-direct.pt")
+                with (root/"metrics.jsonl").open("a") as stream:
+                    print(json.dumps(dict(step=step, direct_panel=baseline)),file=stream)
+                print("starting panel", baseline)
+            else:
+                with (root/"metrics.jsonl").open() as stream:
+                    best_mel = min(sum(r["direct_panel"]["mel/validation"])/len(a.rates)
+                                   for r in map(json.loads,stream) if "direct_panel" in r)
+                if wide:
+                    # A best checkpoint may have been committed before the log record.
+                    with (root/"metrics.jsonl").open() as stream:
+                        last = max(row["step"] for row in map(json.loads,stream))
+                    if last < step:
+                        panel = evaluate_direct(m, codec, mel, samples, a.rates)
+                        with (root/"metrics.jsonl").open("a") as stream:
+                            print(json.dumps(dict(step=step,direct_panel=panel)),file=stream)
+                        score = sum(panel["mel/validation"])/len(a.rates)
+                        if score < best_mel:
+                            best_mel = score
+                            link = root/"resume-best.tmp"
+                            os.link(root/"latest.pt", link)
+                            link.replace(root/"best-direct.pt")
+        dist.barrier()
+        tic = time.monotonic()
+    if stage2:
+        if not rank:
+            samples = panels(a, codec, root)
+            # Fixed short clips from both splits, keep the same excerpts across steps.
+            for split, (z, x, lengths) in samples.items():
+                indices = torch.linspace(0,len(lengths)-1,min(12,len(lengths))).long().tolist()
+                samples[split] = (z[indices,:16], x[indices,:64000], [min(16,lengths[i]) for i in indices])
+                print("panel subset", split, indices)
+        dist.barrier()
+        tic = time.monotonic()
     first_update = step + 1
     for epoch in range(start_epoch, a.epochs):
         blocks = 0
@@ -536,7 +789,8 @@ def main():
                 if scaled:
                     scale_sums = torch.zeros(5, device="cuda")
                 logging = (step == first_update or step % a.log_every == 0 or step == a.max_steps
-                           or (observed and (step % 100 == 0 or step == first_update)))
+                           or (observed and (step % 100 == 0 or step == first_update))
+                           or (direct_stage and cache_complete and done + capacity >= n))
                 if logging:
                     fsq_stats = torch.zeros(3, device="cuda")
                     hist = torch.zeros(8192, device="cuda")
@@ -550,8 +804,24 @@ def main():
             progress = epoch + done / (n if epoch else count)
             lr = a.peak_lr * min(step / a.warmup, 1) * (
                 0.1 + 0.9 * (1 + math.cos(math.pi * progress / a.epochs)) / 2)
+            if wide and step <= a.warmup:
+                lr = a.peak_lr * (0.1 + 0.9 * (step-1) / max(1,a.warmup-1))
+                if flow_anchor is not None:
+                    anchor_step, anchor_lr = flow_anchor
+                    lr = anchor_lr + (a.peak_lr - anchor_lr) * (step-anchor_step) / (a.warmup-anchor_step)
+            if fixed or (step == first_update and a.direct_resume_lr is not None):
+                lr = a.direct_resume_lr
             opt.param_groups[0]["lr"] = lr
-            if a.residual64:
+            if split_direct:
+                opt.param_groups[1]["lr"] = lr * a.direct_lr_scale
+            if split_flow:
+                opt.param_groups[1]["lr"] = lr * (a.flow_peak_lr / a.peak_lr)
+            if wide:
+                # 10% per power through 64, 15% full, 15% uniform.
+                u = torch.randint(20, z.shape[:-2], device="cuda")
+                keep = torch.where(u < 17, 1 << (u // 2).clamp_max(7),
+                                   torch.randint(1, slots+1, u.shape, device="cuda"))
+            elif a.residual64:
                 # 10% each for 1..32 powers of two, 25% full, 15% uniform.
                 u = torch.randint(20, z.shape[:-2], device="cuda")
                 keep = torch.where(u < 17, 1 << (u // 2).clamp_max(6),
@@ -561,15 +831,18 @@ def main():
                 keep.masked_fill_(torch.rand_like(keep, dtype=torch.float32) < 0.25, 32)
             else:
                 keep = rates[torch.randint(len(a.rates), z.shape[:-2], device="cuda")]
-            t = torch.rand(z.shape[:-2], device="cuda")
-            eps = torch.randn_like(z)
-            deterministic = None
-            if causal:
-                special = torch.rand_like(t) < (0.5 if a.residual64 else 0.25)
-                if a.schedule == "zero":
-                    t = t.masked_fill(special, 0.)
-                elif a.schedule == "det":
-                    deterministic = special
+            if direct_stage:
+                deterministic = torch.ones_like(keep,dtype=torch.bool)
+            else:
+                t = torch.rand(z.shape[:-2], device="cuda")
+                eps = torch.randn_like(z)
+                deterministic = None
+                if causal:
+                    special = torch.rand_like(t) < (0.5 if a.residual64 else 0.25)
+                    if a.schedule == "zero":
+                        t = t.masked_fill(special, 0.)
+                    elif a.schedule == "det":
+                        deterministic = torch.zeros_like(special) if stage2 else special
             if a.monitor_fsq and logging:
                 hook = m.encoder.fsq.register_forward_pre_hook(capture_fsq)
             with nullcontext() if sync else ddp.no_sync():
@@ -580,7 +853,8 @@ def main():
                 else:
                     with torch.autocast("cuda", torch.bfloat16):
                         if causal:
-                            result = ddp(z, keep, t, eps, segment, deterministic, endpoint=bool(mel), decoder_only_mel=a.decoder_only_mel)
+                            result = (ddp(z, keep, segment) if direct_stage else
+                                      ddp(z, keep, t, eps, segment, deterministic, endpoint=bool(mel), decoder_only_mel=a.decoder_only_mel, rollout_two=a.rollout_two))
                             err, ids = result[:2]
                             loss = (err * valid_count).sum() * world / capacity
                         else:
@@ -588,7 +862,9 @@ def main():
                             err, ids = result[:2]
                             loss = err[:valid_count].sum() * world / capacity
                         if mel:
-                            wav = codec.decode(codec.stats.restore(result[2].reshape(-1, 1, 32, 128)))[0]
+                            # MSE-only still reports the same Mel metric, with no backward path.
+                            pred = result[2].detach() if fixed == "mse" else result[2]
+                            wav = codec.decode(codec.stats.restore(pred.reshape(-1, 1, 32, 128)))[0]
                     flow_loss = loss.detach()
                     if mel:
                         per_block = mel(wav, reference.reshape(-1, 4000)).reshape_as(err)
@@ -597,6 +873,8 @@ def main():
                         if a.flow_mel_weight is not None:
                             weights = torch.where(deterministic, a.mel_weight, a.flow_mel_weight)
                             mel_term = (per_block * valid_count * weights).sum() * world / capacity
+                        if fixed == "mse":
+                            mel_term = mel_term.new_zeros(())
                         loss = loss + mel_term
                     if a.adaptive_det or a.det_weight != 1:
                         det_loss = (err * valid_count * deterministic).sum() * world / capacity
@@ -607,7 +885,8 @@ def main():
                             det_weight = float((ema[1] / ema[0].clamp_min(1e-9)).clamp(1, 8))
                         loss = loss + (det_weight - 1) * det_loss
                 if observed:
-                    accumulate_observed(window, keep, valid_count, segment, deterministic, err, per_block)
+                    accumulate_observed(window, keep, valid_count, segment, deterministic, err, per_block,
+                                            target=z if direct_stage else None)
                 if scaled:
                     aux, moments, scale = result[3:]
                     aux_sum = (aux * valid_count).sum()
@@ -642,29 +921,41 @@ def main():
                     ids, keep = (ids[valid_count], keep[valid_count]) if causal else (ids[:valid_count], keep[:valid_count])
                     valid = ids[torch.arange(slots,device="cuda")[None] < keep[:,None]]
                     hist.scatter_add_(0,valid,torch.ones_like(valid,dtype=torch.float))
+            if fixed:
+                audit_parts.extend([v.detach().reshape(-1).short() for v in (result[1], keep, segment)])
+                if sync and logging:
+                    audit.update(torch.cat(audit_parts).cpu().numpy().tobytes())
+                    audit_parts.clear()
+                    print("fixed IDs", rank, step, audit.hexdigest(),flush=True)
             if not sync:
                 continue
             if blocks != capacity:
                 torch._foreach_mul_([p.grad for p in m.parameters() if p.grad is not None],capacity/blocks)
             if step == 1:
                 for name, param in m.named_parameters():
-                    if name in ("encoder.inp.weight", "flow.code.weight", "flow.id_embedding.weight"):
+                    if param.requires_grad and name in ("encoder.inp.weight", "flow.code.weight", "flow.id_embedding.weight"):
                         print("gradient", name, param.grad.norm().item())
             if a.monitor_fsq and logging:
                 dist.all_reduce(fsq_stats)
-            if a.dual_history:
-                if a.flow_only_from:
+            if stage2 or a.dual_history or split_flow or direct_stage:
+                if fixed:
+                    assert all(p.grad is None for p in enc)
+                    assert all(p.grad is not None for p in decoder)
+                    norms = torch.zeros(2,device="cuda")
+                    norms[1] = torch.nn.utils.clip_grad_norm_(decoder, clip_limits[1], error_if_nonfinite=True)
+                elif stage2 or a.flow_only_from:
                     if step == first_update:
                         assert all(p.grad is None for group in groups[:2] for p in group)
                         assert all(p.grad is not None for p in flow_params)
+                        print("Flow gradients checked, Encoder and Direct frozen", rank)
                     norms = torch.zeros(3, device="cuda")
-                    norms[2] = torch.nn.utils.clip_grad_norm_(flow_params, 1., error_if_nonfinite=True)
+                    norms[2] = torch.nn.utils.clip_grad_norm_(flow_params, clip_limits[2], error_if_nonfinite=True)
                 else:
-                    norms = torch.stack([torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
-                                         for params in groups])
+                    norms = torch.stack([torch.nn.utils.clip_grad_norm_(params, limit, error_if_nonfinite=True)
+                                         for params, limit in zip(groups, clip_limits, strict=True)])
                 norm = norms.norm()
                 branch_norms = (norms[0], norms[1:].norm())
-                clip_count += (norms > 1)
+                clip_count += (norms > clip_thresholds)
             else:
                 if a.monitor_fsq and logging:
                     branch_norms = torch.stack([grad_norm(enc), grad_norm(decoder)])
@@ -686,6 +977,8 @@ def main():
                 if a.residual_scale == "ema":
                     m.scale_moments.lerp_(scale_sums[:2], .01)
             opt.step()
+            if shadow is not None:
+                torch._foreach_lerp_(list(shadow.values()), list(live.values()), 1 - a.flow_ema)
             used, blocks = blocks, 0
             if logging:
                 dist.all_reduce(hist)
@@ -697,6 +990,14 @@ def main():
                     "train/grad_norm":norm.item(), "train/active_ids":(hist>0).sum().item(),
                     "train/blocks_s":seen/(time.monotonic()-tic),
                 }
+                if split_direct:
+                    metrics["train/direct_lr"] = opt.param_groups[1]["lr"]
+                if split_flow:
+                    metrics["train/flow_lr"] = opt.param_groups[1]["lr"]
+                if stage2 or split_flow or a.dual_history or direct_stage:
+                    for name, value, clipped in zip(("encoder","direct","flow"), norms, clip_count):
+                        metrics[f"grad/{name}"] = value.item()
+                        metrics[f"clip/{name}"] = clipped.item() / clip_steps
                 if observed and (step == first_update or step % 100 == 0 or step == a.max_steps
                                  or (cache_complete and done == n)):
                     dist.all_reduce(window)
@@ -712,9 +1013,6 @@ def main():
                     reduced = window.clone()
                     dist.all_reduce(reduced)
                     metrics.update(summarize(reduced, a.mel_weight))
-                    for name, value, clipped in zip(("encoder","direct","flow"), norms, clip_count):
-                        metrics[f"grad/{name}"] = value.item()
-                        metrics[f"clip/{name}"] = clipped.item() / clip_steps
                     if step == first_update or step % 100 == 0 or (done == n and cache_complete):
                         if not rank:
                             metrics["prefix"] = by_prefix(reduced.cpu())
@@ -756,7 +1054,48 @@ def main():
                         metrics["train/loss"] += metrics["scale/log_mse"]
                 if not rank and a.monitor_gpu:
                     metrics.update(monitor.metrics())
-                if step == 1 or step % 1000 == 0:
+                if direct_stage:
+                    if fixed:
+                        metrics["train/clip_ratio"] = metrics["clip/direct"]
+                        metrics.pop("grad/encoder")
+                        metrics.pop("clip/encoder")
+                    metrics["direct_only"] = True
+                    metrics.pop("train/flow_mse")
+                    if not rank and (step % 500 == 0 or step in (100, a.max_steps) or (cache_complete and done == n)):
+                        panel = evaluate_direct(m, codec, mel, samples, a.rates)
+                        metrics["direct_panel"] = panel
+                        score = sum(panel["mel/validation"])/len(a.rates)
+                        if score < best_mel:
+                            best_mel = score
+                            save()
+                            link = root/"direct-best.tmp"
+                            os.link(root/"latest.pt", link)
+                            link.replace(root/"best-direct.pt")
+                elif stage2:
+                    metrics["flow_only"] = True
+                    if a.rollout_two:
+                        metrics["train/endpoint_mse"] = metrics.pop("train/flow_mse")
+                        metrics["train/grad_scale"] = min(1., a.flow_grad_clip / max(metrics["grad/flow"], 1e-9))
+                    for key in ("train/det_mse", "train/det_weight", "train/det_fraction"):
+                        metrics.pop(key, None)
+                    if step in (10,100,a.max_steps) or step % 1000 == 0:
+                        if not rank:
+                            steps = (0, 1, 2, 4, 8, 16) if a.rollout_two else (0, 1, 4, 8)
+                            panel = assess(m, codec, mel, samples, a.rates, steps)
+                            if shadow is not None:
+                                backup = {k:v.clone() for k,v in live.items()}
+                                try:
+                                    for k, v in live.items():
+                                        v.copy_(shadow[k])
+                                    smooth = assess(m, codec, mel, samples, a.rates, steps)
+                                    panel.update({k+"_ema":v for k,v in smooth.items() if "_flow" in k})
+                                finally:
+                                    for k,v in live.items():
+                                        v.copy_(backup[k])
+                                    del backup
+                            metrics["direct_panel"] = panel
+                        dist.barrier()
+                elif step == 1 or step % 1000 == 0:
                     if demo is not None and not rank:
                         if a.dual_history:
                             metrics.update(evaluate(m, codec, mel, *demo, a.rates))

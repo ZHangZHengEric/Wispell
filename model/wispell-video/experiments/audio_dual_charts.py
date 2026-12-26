@@ -35,7 +35,7 @@ class Lines:
                             [s, values[i]] for s, values in sorted(self.points.items())
                         ],
                     }
-                    for i, k in enumerate(RATES)
+                    for i, k in enumerate(RATES + ((128,) if len(next(iter(self.points.values()))) == 8 else ()))
                 ],
             },
             allow_nan=False,
@@ -54,11 +54,20 @@ class History:
             self.dirty.add(key)
 
     def update(self, row, step):
+        for key, values in row.get("direct_panel", {}).items():
+            self.add(key, step, values)
         for branch in ("local", "context"):
             if "prefix" in row:
-                for term in ("det_mse", "det_mel", "flow_mse", "flow_mel"):
+                for term in ("det_mse", "det_mel", "det_nmse", "flow_mse", "flow_mel"):
+                    if row.get("flow_only") and term.startswith("det"):
+                        continue
+                    if term == "det_nmse" and branch + "_" + term not in row["prefix"]:
+                        continue
                     v = row["prefix"][branch + "_" + term]
-                    self.add(f"loss/{branch}_{term}", step, [v[k - 1] for k in RATES])
+                    if not (row.get("direct_only") and term.startswith("flow")):
+                        if term == "flow_mse" and "train/endpoint_mse" in row:
+                            term = "endpoint_mse"
+                        self.add(f"loss/{branch}_{term}", step, [v[k - 1] for k in (RATES + ((128,) if len(v)==128 else ()))])
             for metric in ("snr", "mel"):
                 for mode in ("direct", "flow1", "flow8"):
                     name = f"{metric}/{branch}_{mode}"
@@ -75,12 +84,19 @@ class History:
                 "train/loss",
                 "train/epoch",
                 "train/lr",
+                "train/flow_lr", "train/direct_lr",
+                "grad/flow", "grad/encoder", "grad/direct",
+                "clip/flow", "clip/encoder", "clip/direct",
                 "train/blocks_s",
                 "train/active_ids",
                 "train/fsq_saturation_ratio",
                 "train/fsq_entropy_bits",
             }
         }
+        if row.get("flow_only"):
+            data.update({k:v for k,v in row.items() if k.startswith("gpu") or k in ("train/flow_mse", "train/endpoint_mse", "train/grad_scale", "train/log_mel")})
+        if row.get("direct_only"):
+            data.update({k:v for k,v in row.items() if k.startswith("gpu") or k in ("train/det_mse", "train/log_mel")})
         for name in sorted(self.dirty):
             data[name] = swanlab.ECharts(Lines(self.charts[name]))
         self.dirty.clear()
@@ -90,8 +106,9 @@ class History:
 def metric_label(key):
     """Display direction only. Raw training JSON keys remain stable."""
     group = key.partition("/")[0]
-    if group in ("loss", "mel", "panel_mel") or key in {
-        "train/loss",
+    if group in ("loss", "mse", "mel", "panel_mel") or key in {
+        "train/loss", "train/endpoint_mse",
+        "train/det_mse", "train/log_mel", "train/flow_mse",
         "direct/residual_mse",
         "direct/old_id_mse",
     }:

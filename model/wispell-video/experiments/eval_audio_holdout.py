@@ -11,18 +11,21 @@ import torch.nn.functional as F
 from train_standalone_codec import build, load
 
 
-def selections(cfg):
+def selections(cfg, panel="validation"):
     root=Path(cfg.audio_set)
     args=json.loads(Path(cfg.manifests).read_text())
     train=set()
     choices={}
-    for split in ('train','validation'):
+    for split in (('train','validation') if panel=='validation' else ('train',)):
         for row in map(json.loads,(root/(split+'.jsonl')).open()):
             group=row['source']
             path=root/row['audio_path']
             start,end=[round(row[key]*24000) for key in ('start_s','end_s')]
-            keys={str(path.resolve()),row['group_id'],group+'/'+row['source_id']}
-            if split=='train':
+            keys={row['group_id'],group+'/'+row['source_id']}
+            # The packed manifest can contain many recordings per WAV.
+            if getattr(cfg, 'direct_slots', 64) != 128:
+                keys.add(str(path.resolve()))
+            if split!=panel:
                 train.update(keys)
             else:
                 choices.setdefault(group,[]).append((keys,row['source_id'],'audio',path,start,end-start))
@@ -36,7 +39,7 @@ def selections(cfg):
                 keys={str(path.resolve()),group+'/'+row['id']}
                 if 'sha256' in row:
                     keys.add(row['sha256'])
-                if split=='train':
+                if split!=panel:
                     train.update(keys)
                     continue
                 if group=='video' and not row.get('has_audio',False):
@@ -46,7 +49,10 @@ def selections(cfg):
                 choices.setdefault(group,[]).append((keys,row.get('action',row.get('title',row['id'])),
                     group,path,(length-n)//2,n))
     seen=set()
-    for group in ['Muse','MusicBench','clotho','piano','video','udio_dataset','sfx-kit']:
+    groups = ['Muse','MusicBench','clotho','piano','video','udio_dataset','sfx-kit']
+    if getattr(cfg, 'direct_slots', 64) == 128:
+        groups = sorted(choices)
+    for group in groups:
         items=choices[group]
         random.Random(1981).shuffle(items)
         print('pool',group,len(items),'overlap',sum(bool(x[0]&train) for x in items),flush=True)

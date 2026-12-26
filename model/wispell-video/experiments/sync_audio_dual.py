@@ -39,7 +39,7 @@ run = swanlab.init(
     **({"id": rid.read_text().strip(), "resume": "must"} if rid.exists() else {}),
 )
 rid.write_text(run.id)
-last = int(cursor.read_text()) if cursor.exists() else 0
+last = int(cursor.read_text()) if cursor.exists() else -1
 from audio_dual_charts import History, metric_label
 
 history = History()

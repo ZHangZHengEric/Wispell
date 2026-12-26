@@ -44,3 +44,39 @@ bash scripts/audio_sft/run.sh
 ```
 
 [下载脚本](../scripts/audio_sft/download.py) · [制备脚本](../scripts/audio_sft/build.py) · [验收脚本](../scripts/audio_sft/check.py)
+
+## 第二批音频与中英文 TTS 下载记录
+
+训练机 `rcrai-4090` 的 `/gfs/zhangzheng/wispell/audio-sft-v2` 已启动独立下载。清单共 43 个文件、112,198,898,499 字节，包含说明和标注。未并入第一批训练集。
+
+| 来源 | 范围 | 下载量 | 使用说明 |
+| --- | --- | ---: | --- |
+| [WavCaps](https://huggingface.co/datasets/cvssp/WavCaps) | AudioSet_SL 分卷、as_final.json 和排除清单 | 36.15 GB | 仅限学术研究，单独存放 |
+| [ProgrammaticAudio](https://huggingface.co/datasets/laion/ProgrammaticAudio) | train 下的 26 个 tar | 46.75 GB | CC0，合成音频 |
+| [AISHELL-3](https://www.openslr.org/93/) | data_aishell3.tgz，普通话多人朗读，含汉字和拼音 | 19.06 GB | Apache 2.0 |
+| [LibriTTS](https://www.openslr.org/60/) | train-clean-100、dev-clean、test-clean | 10.25 GB | CC BY 4.0，保留署名信息 |
+
+TTS 单独保留原文、规范化文本（如有）、语言和说话人 ID，沿用官方划分，开发集和测试集不参加训练。待解包、核对音文匹配及有效时长后再定采样权重。
+
+在上述服务器目录查看 `manifest.json` 和 `ranges.log`。Hugging Face 文件按固定版本及上游哈希校验，OpenSLR 包检查长度和 gzip 完整性，另存本地 SHA-256。下载脚本仅部署在该目录。中断后可在该目录执行以下命令，文件锁防止重复启动。
+
+```bash
+nohup flock -n download.lock python3 -u ranges.py >> ranges.log 2>&1 </dev/null &
+```
+
+以日志末尾的 `DONE` 和全部 43 个文件的校验结果确认下载完成。
+
+## 普通话参考音色与情感语音
+
+复用 [AISHELL-3](https://www.openslr.org/93/) 的 train 和 test。按官方划分和说话人分组，在组内为目标音频选择转写不同、PCM 哈希不同的参考音频。找不到配对的样本跳过。训练机上的 preview-voice 只用于检查官方测试集片段，不能并入训练。
+
+新增 [CSEMOTIONS](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS/tree/19498e62e6745cf9ec9b69a44b826caa467eac31)，8 个 Parquet 分片，约 3.08 GB。按 [NOTICE](https://huggingface.co/datasets/ATH-MaaS/CSEMOTIONS/blob/19498e62e6745cf9ec9b69a44b826caa467eac31/NOTICE) 将整批隔离为研究用途。按说话人排序每五人留一人验证。情感与参考音色清单共享音频，统计时只计一次。首轮验证说话人泛化，未按文本隔离。
+
+训练机 audio-sft-v2 下的 voice_queue.py 等待 AISHELL-3 校验完成，再启动其配对和情感数据下载。进度见 voice.log。以下命令供原始文件校验后单独重建，需 numpy、soundfile、soxr 和 pyarrow，输出目录须尚不存在。
+
+```bash
+python3 prepare_voice.py AISHELL-3 tts/93/data_aishell3.tgz reference-aishell3
+python3 prepare_voice.py CSEMOTIONS research/CSEMOTIONS research/CSEMOTIONS/prepared
+```
+
+[制备脚本](../scripts/audio_sft/prepare_voice.py) 输出 24 kHz 单声道 FLAC 和分任务 JSONL。reference_audio_path 为条件输入，audio_path 为目标，均相对输出目录。情感标签来自原始标注。清单未接入音乐训练脚本。

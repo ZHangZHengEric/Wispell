@@ -81,6 +81,7 @@ def main():
                                   residual_scale=ck["config"].get("residual_scale", "none"),
                                   history_blocks=ck["config"].get("history_blocks"),
                                   direct_same_layer=ck["config"].get("direct_same_layer", False),
+                                  flow_qk_norm=ck["config"].get("flow_qk_norm", False),
                                   flow_shape=ck["config"].get("flow_shape"),
                                   large120=ck["config"].get("large120", False),
                                   isolate_flow=ck["config"].get("isolate_flow", False))

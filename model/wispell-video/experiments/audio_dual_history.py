@@ -36,15 +36,19 @@ def dual_loss(ddp, codec, mel, z, keep, t, eps, seg, ref, valid, weight, totals)
 
 
 @torch.no_grad()
-def accumulate_observed(totals, keep, valid, segment, direct, mse, spectral):
+def accumulate_observed(totals, keep, valid, segment, direct, mse, spectral, target=None):
     """Group actual single-path terms. Segment IDs increase at each reset."""
     context = torch.zeros_like(valid)
     context[:, 1:] = (segment[:, 1:] == segment[:, :-1]) & valid[:, :-1]
     slots = totals.size(2)
     index = ((context.long() * 2 + (~direct).long()) * slots + keep - 1)
-    values = torch.stack((torch.ones_like(mse), mse, spectral), -1).float()
+    terms = [torch.ones_like(mse), mse, spectral]
+    if target is not None:
+        energy = target.float().square().mean((-1, -2))
+        terms.append(mse.float() / (energy + 1e-6))
+    values = torch.stack(terms, -1).float()
     values.masked_fill_(~valid[...,None], 0)
-    totals.view(-1,3).index_add_(0,index.flatten(),values.reshape(-1,3))
+    totals.view(-1,len(terms)).index_add_(0,index.flatten(),values.reshape(-1,len(terms)))
 
 
 def summarize(totals, weight):
@@ -62,7 +66,7 @@ def by_prefix(totals):
         for j, path in enumerate(("det", "flow")):
             count = totals[i,j,:,0]
             result[name+"_"+path+"_count"] = count.long().tolist()
-            for col, metric in enumerate(("mse", "mel"), 1):
+            for col, metric in enumerate(("mse", "mel", "nmse")[:totals.size(-1)-1], 1):
                 values = (totals[i,j,:,col] / count.clamp_min(1)).tolist()
                 result[name+"_"+path+"_"+metric] = [
                     value if num else None for num, value in zip(count.tolist(), values)]

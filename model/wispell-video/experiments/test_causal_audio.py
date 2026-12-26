@@ -236,3 +236,90 @@ def test_decoder_only_mel(decoder_only=True):
                                 (m.flow, m.dec_read, m.base_condition)), expected):
             assert any(p.grad is not None and p.grad.abs().max() > 0
                        for part in parts for p in part.parameters()) == want
+
+
+def test_flow_qk_norm():
+    from audio_flow_diagnostics import attention_stats
+    from train_audio_flow import residual_groups
+    from wispell_video.audio_tokenizer import normalize_qk
+
+    torch.manual_seed(41)
+    kwargs = dict(length=128, mode_marker=True, slots=64, residual=True,
+                  isolate_flow=True, history_blocks=16, flow_shape=(128, 3))
+    old = CausalAudioTokenizer(**kwargs)
+    new = CausalAudioTokenizer(**kwargs, flow_qk_norm=True)
+    new.load_state_dict(old.state_dict(), strict=True)
+    assert new.dec_read.qk_norm and not new.enc_read.qk_norm and not new.direct_read.qk_norm
+    assert all(b.qk_norm for b in new.flow.blocks[:-1])
+    assert not any(b.qk_norm for b in new.direct.blocks[:-1])
+    packed = torch.randn(2, 96, 3 * 128) * 1e4
+    assert attention_stats(new.flow.blocks[0], packed)[2] <= 8.001
+    q, k = normalize_qk(packed.bfloat16(), torch.zeros_like(packed).bfloat16())
+    assert q.dtype == k.dtype == torch.bfloat16 and not k.any()
+    seg = torch.tensor([[0, 0, 1, 1]])
+    z = torch.randn(1, 4, 32, 128)
+    eps = torch.randn_like(z)
+    ids = old.encode(z, segments=seg)
+    assert torch.equal(ids, new.encode(z, segments=seg))
+    torch.testing.assert_close(old.decode(ids, 0, eps, seg), new.decode(ids, 0, eps, seg))
+    y = new.decode(ids, 2, eps, seg)
+    torch.testing.assert_close(y[:, 2:], new.decode(ids[:, 2:], 2, eps[:, 2:]), atol=2e-5, rtol=1e-4)
+    assert not torch.allclose(y, old.decode(ids, 2, eps, seg))
+    groups = residual_groups(new)
+    assert sum(map(len, groups)) == len(list(new.parameters()))
+    mask = torch.zeros_like(seg, dtype=torch.bool)
+    err, _ = new(z, torch.full_like(seg, 64), torch.rand_like(seg.float()), eps, seg, mask)
+    err.mean().backward()
+    assert all(p.grad is None or not p.grad.any() for p in groups[0] + groups[1])
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in groups[2])
+    assert new.flow.blocks[0].qkv.weight.grad.norm() > 0
+
+
+def test_time_block_zero_and_condition():
+    from wispell_video.causal_audio import TimeBlock
+    torch.manual_seed(71)
+    block = TimeBlock(128, True)
+    x = torch.randn(2, 5, 128)
+    t = torch.randn(2, 128)
+    mask = torch.ones(2, 1, 1, 5, dtype=torch.bool)
+    mask[..., 2] = False
+    y = block(x, mask, t)
+    torch.testing.assert_close(x, y, rtol=0., atol=0.)
+    y.square().mean().backward()
+    assert block.mod[-1].weight.grad.norm() > 0
+    with torch.no_grad():
+        block.mod[-1].weight.add_(block.mod[-1].weight.grad, alpha=-0.1)
+        assert not torch.equal(block(x, mask, t), block(x, mask, -t))
+        changed = x.clone()
+        changed[:, 2] = torch.randn_like(x[:, 2])
+        torch.testing.assert_close(block(x, mask, t)[:, 3:], block(changed, mask, t)[:, 3:])
+
+
+def test_two_step_endpoint():
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=128, residual=True,
+                             isolate_flow=True, flow_shape=(128, 3),
+                             history_blocks=16, flow_qk_norm=True, flow_adaln=True)
+    for module in (m.encoder, m.enc_read, m.direct, m.direct_read):
+        module.requires_grad_(False)
+    z = torch.randn(1, 3, 32, 128)
+    seg = torch.tensor([[0, 0, 1]])
+    keep = torch.full_like(seg, 32)
+    noise = torch.randn_like(z)
+    outputs = []
+
+    def capture(module, args, output):
+        output.retain_grad()
+        outputs.append(output)
+
+    handle = m.flow.velocity.register_forward_hook(capture)
+    err, ids, pred = m(z, keep, None, noise, seg, endpoint=True, rollout_two=True)
+    handle.remove()
+    torch.testing.assert_close(err, (pred - z).square().mean((-1, -2)))
+    err.mean().backward()
+    assert len(outputs) == 2 and all(x.grad.norm() > 0 for x in outputs)
+    assert all(p.grad is None for p in m.parameters() if not p.requires_grad)
+    # First blocks after resets have identical history in training and streaming.
+    with torch.no_grad():
+        stream = m.decode(ids[..., :32], 2, noise, seg)
+        torch.testing.assert_close(pred[:, ::2], stream[:, ::2], atol=1e-5, rtol=1e-4)

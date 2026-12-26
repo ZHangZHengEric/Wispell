@@ -3,14 +3,15 @@
 import torch
 from torch import nn
 from torch.nn import functional as F
-from .audio_tokenizer import AudioFlowTokenizer, FullLatentFlow
+from .audio_tokenizer import AudioFlowTokenizer, FullLatentFlow, normalize_qk, Block
 
 
 class TemporalRead(nn.Module):
     """Attend along time per slot, interleaved with within-block self attention."""
 
-    def __init__(self, d, source, limit):
+    def __init__(self, d, source, limit, *, qk_norm=False):
         super().__init__()
+        self.qk_norm = qk_norm
         self.q = nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 128))
         self.kv = nn.Linear(source, 256)
         self.out = nn.Linear(128, d, bias=False)
@@ -50,6 +51,8 @@ class TemporalRead(nn.Module):
 
         q = heads(self.q(x))
         k, v = [F.pad(heads(a), (0, 0, 0, 1)) for a in (memory if projected else self.kv(memory)).chunk(2, -1)]
+        if self.qk_norm:
+            q, k = normalize_qk(q, k)
         a = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask.repeat(1, s, 1, 1).to(q.dtype)
         )
@@ -58,9 +61,33 @@ class TemporalRead(nn.Module):
         )
 
 
+class TimeBlock(Block):
+    """Per-layer adaLN-Zero for the residual velocity field only."""
+
+    def __init__(self, width, qk_norm):
+        super().__init__(width, qk_norm=qk_norm)
+        self.norm = nn.LayerNorm(width, elementwise_affine=False)
+        self.ff[0] = nn.LayerNorm(width, elementwise_affine=False)
+        self.mod = nn.Sequential(nn.SiLU(), nn.Linear(width, 6 * width))
+        nn.init.zeros_(self.mod[-1].weight)
+        nn.init.zeros_(self.mod[-1].bias)
+
+    def forward(self, x, mask, time):
+        b, n, d = x.shape
+        shift, scale, gate, shift_f, scale_f, gate_f = self.mod(time)[:, None].chunk(6, -1)
+        h = self.norm(x) * (1 + scale) + shift
+        q, k, v = self.qkv(h).reshape(b, n, 3, d // 64, 64).permute(2, 0, 3, 1, 4).unbind()
+        if self.qk_norm:
+            q, k = normalize_qk(q, k)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        x = x + gate * self.proj(y.transpose(1, 2).reshape(b, n, d))
+        h = self.ff[0](x) * (1 + scale_f) + shift_f
+        return x + gate_f * self.ff[3](self.ff[2](self.ff[1](h)))
+
+
 class CausalAudioTokenizer(AudioFlowTokenizer):
-    def __init__(self, length=64, id_embedding=False, mode_marker=False, slots=32, residual=False, residual_scale="none", *, large120=False, isolate_flow=False, direct_same_layer=False, flow_shape=None, history_blocks=None):
-        if slots not in (32, 64) or (residual and (not mode_marker or id_embedding)):
+    def __init__(self, length=64, id_embedding=False, mode_marker=False, slots=32, residual=False, residual_scale="none", *, large120=False, isolate_flow=False, direct_same_layer=False, flow_shape=None, history_blocks=None, flow_qk_norm=False, flow_adaln=False):
+        if slots not in (32, 64, 128) or (residual and (not mode_marker or id_embedding)):
             raise ValueError("residual mode requires deterministic training without ID embedding")
         if (large120 or isolate_flow) and not residual:
             raise ValueError("large120 and flow isolation require residual mode")
@@ -77,7 +104,14 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
         super().__init__(id_embedding=id_embedding, slots=slots,
                          depth=flow_depth,
                          encoder_width=enc_width, encoder_depth=6 if large120 else 3,
-                         flow_width=flow_width)
+                         flow_width=flow_width, flow_qk_norm=flow_qk_norm)
+        if flow_adaln:
+            if not residual:
+                raise ValueError("flow_adaln needs residual flow")
+            self.flow.blocks = nn.Sequential(
+                *(TimeBlock(flow_width, flow_qk_norm) for _ in range(flow_depth)),
+                nn.LayerNorm(flow_width),
+            )
         self.slots = slots
         self.residual = residual
         self.memory_dim = 128 + 6 * (slots // 32)
@@ -89,7 +123,7 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
             raise ValueError("history_blocks must be in [1, length-1]")
         self.history_blocks = history_blocks
         self.enc_read = TemporalRead(enc_width, enc_width, history_blocks)
-        self.dec_read = TemporalRead(flow_width, self.memory_dim, history_blocks)
+        self.dec_read = TemporalRead(flow_width, self.memory_dim, history_blocks, qk_norm=flow_qk_norm)
         if residual:
             self.direct = FullLatentFlow(depth=7 if large120 else 5, slots=slots)
             self.direct_read = TemporalRead(512, 512 if direct_same_layer else self.memory_dim, history_blocks)
@@ -156,8 +190,20 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
         if base is not None:
             noisy = noisy + self.base_condition(base.flatten(0, 1))
         h = torch.cat([codes, noisy], 1) + f.pos + time[:, None]
+        extra_mask = None
+        if self.slots == 128:
+            # The first 64 slots keep the original learned blank convention.
+            # Extra blanks must not change the attention denominator for short prefixes.
+            keys = F.pad(visible[:, 64:], (64, 32), value=True)
+            extra_mask = keys[:, None, None, :]
         for j, layer in enumerate(f.blocks):
-            h = layer(h)
+            if isinstance(layer, TimeBlock):
+                h = layer(h, extra_mask, time)
+            elif not direct and torch.is_grad_enabled() and j < getattr(self, "flow_checkpoint_layers", 0):
+                from torch.utils.checkpoint import checkpoint
+                h = checkpoint(layer, h, extra_mask, use_reentrant=False, preserve_rng_state=False)
+            else:
+                h = layer(h) if extra_mask is None or isinstance(layer, nn.LayerNorm) else layer(h, extra_mask)
             if j == 2 and mem is not None:
                 features = h[:, self.slots:].reshape(b, n, 32, -1)
                 if direct and self.direct_same_layer:
@@ -198,10 +244,18 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
             flow.append((err, estimate))
         return ids, direct, flow
 
-    def forward(self, z, keep, t, eps, seg, deterministic=None, endpoint=False, flow_indices=None, *, decoder_only_mel=False):
+    def forward(self, z, keep, t, eps, seg, deterministic=None, endpoint=False, flow_indices=None, *, decoder_only_mel=False, rollout_two=False):
         if decoder_only_mel and not (self.isolate_flow and endpoint and flow_indices is None and self.residual_scale == "none"):
             raise ValueError("decoder-only Mel requires isolated unscaled residual training")
         ids, q = self.quantize(z, seg)
+        if rollout_two:
+            if not (self.residual and self.isolate_flow and self.residual_scale == "none"
+                    and endpoint and flow_indices is None and not decoder_only_mel):
+                raise ValueError("Two-step rollout needs isolated unscaled residual Flow")
+            # Teacher-forced past only. Both Euler evaluations stay in the graph.
+            pred = self.sample_latent(eps, q.detach(), keep, self.memory(z, q, keep).detach(),
+                                      seg, ids, steps=2)
+            return (pred - z).square().mean((-1, -2)), ids, pred
         if flow_indices is not None:
             return self.dual_history(z, keep, t, eps, seg, ids, q, flow_indices)
         if self.residual:

@@ -67,6 +67,7 @@ def watch(root, pid):
                 residual=True,
                 large120=getattr(cfg, "large120", False),
                 direct_same_layer=getattr(cfg, "direct_same_layer", False),
+                flow_qk_norm=getattr(cfg, "flow_qk_norm", False),
                 flow_shape=getattr(cfg, "flow_shape", None),
                 history_blocks=getattr(cfg, "history_blocks", None),
                 isolate_flow=getattr(cfg, "isolate_flow", False),
