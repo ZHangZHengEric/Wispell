@@ -86,13 +86,19 @@ class TimeBlock(Block):
 
 
 class CausalAudioTokenizer(AudioFlowTokenizer):
-    def __init__(self, length=64, id_embedding=False, mode_marker=False, slots=32, residual=False, residual_scale="none", *, large120=False, isolate_flow=False, direct_same_layer=False, flow_shape=None, history_blocks=None, flow_qk_norm=False, flow_adaln=False):
+    def __init__(self, length=64, id_embedding=False, mode_marker=False, slots=32, residual=False, residual_scale="none", *, large120=False, isolate_flow=False, direct_same_layer=False, flow_shape=None, history_blocks=None, flow_qk_norm=False, flow_adaln=False, full_latent_flow=False, direct_tokens=False):
         if slots not in (32, 64, 128) or (residual and (not mode_marker or id_embedding)):
             raise ValueError("residual mode requires deterministic training without ID embedding")
         if (large120 or isolate_flow) and not residual:
             raise ValueError("large120 and flow isolation require residual mode")
         if direct_same_layer and not residual:
             raise ValueError("same-layer Direct requires residual mode")
+        if full_latent_flow and not (residual and isolate_flow and residual_scale == "none"):
+            raise ValueError("full-latent Flow requires isolated Direct conditioning without scaling")
+        if direct_tokens and not (full_latent_flow and slots == 128):
+            raise ValueError("Direct tokens require full-latent Flow and Direct128")
+        self.direct_tokens = direct_tokens
+        self.full_latent_flow = full_latent_flow
         self.direct_same_layer = direct_same_layer
         self.isolate_flow = isolate_flow
         enc_width, flow_width = (512, 768) if large120 else (384, 512)
@@ -130,6 +136,15 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
             self.base_condition = nn.Linear(128, flow_width)
         elif mode_marker:
             self.deterministic_marker = nn.Parameter(torch.zeros(512))
+
+        if direct_tokens:
+            # Keep the acoustic positions of the original Flow. Direct itself
+            # still uses the original 128 discrete slots and its own positions.
+            del self.flow.code, self.flow.blank
+            # Canonicalize the singleton stride for the DDP gradient bucket.
+            pos = self.flow.pos[:, -32:].detach().clone(memory_format=torch.contiguous_format)
+            self.flow.pos = nn.Parameter(pos)
+            self.flow.token_type = nn.Parameter(torch.randn(1, 2, flow_width) * 0.02)
 
         if residual_scale not in ("none", "ema", "predict") or (not residual and residual_scale != "none"):
             raise ValueError("invalid residual scale")
@@ -179,23 +194,31 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
         read = self.direct_read if direct else self.dec_read
         phase = t.reshape(-1, 1) * f.freq
         time = f.time(torch.cat([phase.sin(), phase.cos()], -1))
-        visible = torch.arange(self.slots, device=x.device) < keep.reshape(-1, 1)
-        codes = f.code(q.flatten(0, 1))
-        if hasattr(f, "id_embedding"):
-            codes = codes + f.id_embedding(ids.flatten(0, 1))
-        if deterministic is not None:
-            time = time + deterministic.reshape(-1, 1) * self.deterministic_marker
-        codes = torch.where(visible[..., None], codes, f.blank)
-        noisy = f.noisy(x.flatten(0, 1))
-        if base is not None:
-            noisy = noisy + self.base_condition(base.flatten(0, 1))
-        h = torch.cat([codes, noisy], 1) + f.pos + time[:, None]
-        extra_mask = None
-        if self.slots == 128:
-            # The first 64 slots keep the original learned blank convention.
-            # Extra blanks must not change the attention denominator for short prefixes.
-            keys = F.pad(visible[:, 64:], (64, 32), value=True)
-            extra_mask = keys[:, None, None, :]
+        if not direct and self.direct_tokens:
+            # F2: aligned position embeddings, distinct roles. No current FSQ
+            # prefix or prefix mask in this sequence. Time conditions both halves.
+            cond = self.base_condition(base.flatten(0, 1)) + f.pos + f.token_type[:, :1]
+            state = f.noisy(x.flatten(0, 1)) + f.pos + f.token_type[:, 1:]
+            h = torch.cat((cond, state), 1) + time[:, None]
+            extra_mask = None
+        else:
+            visible = torch.arange(self.slots, device=x.device) < keep.reshape(-1, 1)
+            codes = f.code(q.flatten(0, 1))
+            if hasattr(f, "id_embedding"):
+                codes = codes + f.id_embedding(ids.flatten(0, 1))
+            if deterministic is not None:
+                time = time + deterministic.reshape(-1, 1) * self.deterministic_marker
+            codes = torch.where(visible[..., None], codes, f.blank)
+            noisy = f.noisy(x.flatten(0, 1))
+            if base is not None:
+                noisy = noisy + self.base_condition(base.flatten(0, 1))
+            h = torch.cat([codes, noisy], 1) + f.pos + time[:, None]
+            extra_mask = None
+            if self.slots == 128:
+                # The first 64 slots keep the original learned blank convention.
+                # Extra blanks must not change the attention denominator for short prefixes.
+                keys = F.pad(visible[:, 64:], (64, 32), value=True)
+                extra_mask = keys[:, None, None, :]
         for j, layer in enumerate(f.blocks):
             if isinstance(layer, TimeBlock):
                 h = layer(h, extra_mask, time)
@@ -205,7 +228,7 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
             else:
                 h = layer(h) if extra_mask is None or isinstance(layer, nn.LayerNorm) else layer(h, extra_mask)
             if j == 2 and mem is not None:
-                features = h[:, self.slots:].reshape(b, n, 32, -1)
+                features = h[:, -32:].reshape(b, n, 32, -1)
                 if direct and self.direct_same_layer:
                     # Before the temporal residual, all blocks are independent.
                     kv = read.kv(features)
@@ -217,8 +240,8 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
                     hist = read(features, kv, seg, positions, projected=True)
                 else:
                     hist = read(features, mem, seg, positions)
-                h = torch.cat([h[:, :self.slots], hist.flatten(0, 1)], 1)
-        return f.velocity(h[:, self.slots:]).float().reshape_as(x)
+                h = torch.cat([h[:, :-32], hist.flatten(0, 1)], 1)
+        return f.velocity(h[:, -32:]).float().reshape_as(x)
 
     def dual_history(self, z, keep, t, eps, seg, ids, q, indices):
         # Both direct paths see exactly the same codes. Only the decoder's
@@ -248,6 +271,21 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
         if decoder_only_mel and not (self.isolate_flow and endpoint and flow_indices is None and self.residual_scale == "none"):
             raise ValueError("decoder-only Mel requires isolated unscaled residual training")
         ids, q = self.quantize(z, seg)
+        if self.full_latent_flow and not rollout_two:
+            if not self.direct_tokens or decoder_only_mel or flow_indices is not None:
+                raise ValueError("Continuous full-latent Flow requires isolated Direct tokens")
+            # F3 uses the same clean Direct condition and strictly past memory as F2.
+            mem = self.memory(z, q, keep).detach()
+            base = self.velocity(torch.zeros_like(z), torch.zeros_like(t), q, keep,
+                                 mem, seg, direct=True).detach()
+            tau = t[..., None, None]
+            state = eps.lerp(z, tau)
+            v = self.velocity(state, t, q.detach(), keep, mem, seg, base=base)
+            err = (v - (z - eps)).square().mean((-1, -2))
+            if endpoint:
+                # Estimate the clean latent for the auxiliary Mel loss only.
+                return err, ids, state + (1 - tau) * v
+            return err, ids
         if rollout_two:
             if not (self.residual and self.isolate_flow and self.residual_scale == "none"
                     and endpoint and flow_indices is None and not decoder_only_mel):
@@ -327,6 +365,10 @@ class CausalAudioTokenizer(AudioFlowTokenizer):
         for i in range(steps):
             t = x.new_full(keep.shape, start + i * dt)
             x = x + dt * self.velocity(x, t, q, keep, mem, seg, ids, base=base)
+        # Flow C integrates in the full latent space. Direct conditions both
+        # evaluations, but only the zero-step baseline returns Direct itself.
+        if base is not None and self.full_latent_flow:
+            return x
         if base is not None and self.residual_scale != "none":
             x = x * self.scale_for(base)[...,None,None]
         return x if base is None else base + x

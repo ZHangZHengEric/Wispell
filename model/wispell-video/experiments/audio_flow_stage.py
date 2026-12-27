@@ -27,6 +27,20 @@ class StreamingLatents:
         self.loaded = np.zeros(len(items), dtype=bool)
 
     def ready(self, order, length, window, codec, workers):
+        # Large concurrent runs can stream a bounded part of the same permutation.
+        # The two ranks must finish reading before rank 0 discards shared pages.
+        if not hasattr(self.cache, "_page_store"):
+            yield from self._fill(order, length, window, codec, workers)
+            return
+        for part in order.split(window * 128):
+            yield from self._fill(part, length, window, codec, workers)
+            dist.barrier()
+            if self.rank == 0:
+                self.cache._page_store.madvise(mmap.MADV_REMOVE)
+            dist.barrier()
+            self.loaded.fill(False)
+
+    def _fill(self, order, length, window, codec, workers):
         import numpy as np
         if self.loaded.all():
             yield order
@@ -89,14 +103,17 @@ def init_flow_stage(model, args):
           sum(p.numel() for p in model.parameters() if p.requires_grad))
 
 
-def shared_cache(rows):
+def shared_cache(rows, *, bounded=False):
     # Linux anonymous shared file, auto-released after both ranks exit.
     size = rows * 8097 * 2
     info = [None]
     if dist.get_rank() == 0:
         available = int(Path("/proc/meminfo").read_text().split("MemAvailable:")[1].split()[0])*1024
-        if available < size + 96*1024**3:
-            raise MemoryError(f"cache needs {size} bytes plus headroom, available {available}")
+        # A bounded run touches at most 128 windows of 4096 blocks plus
+        # at most two 65-block clips per 128-block sequence.
+        required = min(size, 18 * 1024**3) if bounded else size
+        if available < required + 96*1024**3:
+            raise MemoryError(f"cache needs {required} bytes plus headroom, available {available}")
         fd = os.memfd_create("wispell-flow-cache")
         os.ftruncate(fd, size)
         info[0] = f"/proc/{os.getpid()}/fd/{fd}"
@@ -106,7 +123,10 @@ def shared_cache(rows):
     buf = mmap.mmap(fd, size)
     dist.barrier()
     os.close(fd)
-    return torch.frombuffer(buf, dtype=torch.float16).view(rows, 8097)
+    cache = torch.frombuffer(buf, dtype=torch.float16).view(rows, 8097)
+    if bounded:
+        cache._page_store = buf
+    return cache
 
 
 @torch.inference_mode()

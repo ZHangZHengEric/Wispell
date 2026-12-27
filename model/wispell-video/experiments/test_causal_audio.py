@@ -296,10 +296,23 @@ def test_time_block_zero_and_condition():
 
 
 def test_two_step_endpoint():
+    _check_two_step_endpoint(False)
+
+
+def test_full_latent_two_step_endpoint():
+    _check_two_step_endpoint(True)
+
+
+def test_f2_two_step_endpoint():
+    _check_two_step_endpoint(True, direct_tokens=True)
+
+
+def _check_two_step_endpoint(full_latent, direct_tokens=False):
     torch.manual_seed(41)
     m = CausalAudioTokenizer(128, mode_marker=True, slots=128, residual=True,
                              isolate_flow=True, flow_shape=(128, 3),
-                             history_blocks=16, flow_qk_norm=True, flow_adaln=True)
+                             history_blocks=16, flow_qk_norm=True, flow_adaln=True,
+                             full_latent_flow=full_latent, direct_tokens=direct_tokens)
     for module in (m.encoder, m.enc_read, m.direct, m.direct_read):
         module.requires_grad_(False)
     z = torch.randn(1, 3, 32, 128)
@@ -312,6 +325,22 @@ def test_two_step_endpoint():
         output.retain_grad()
         outputs.append(output)
 
+    inputs = []
+    if direct_tokens:
+        m.flow.blocks[0].register_forward_pre_hook(
+            lambda _, args: inputs.append((args[0].detach(), args[2].detach())))
+    if direct_tokens:
+        # AdaLN-Zero starts with identity blocks. Only after an optimizer step
+        # can the state positions attend to the separate Direct positions.
+        opt = torch.optim.AdamW((p for p in m.parameters() if p.requires_grad), lr=5e-6)
+        warm = m(z, keep, None, noise, seg, endpoint=True, rollout_two=True)[0]
+        warm.mean().backward()
+        assert all(p.grad is not None for p in m.parameters() if p.requires_grad)
+        assert m.base_condition.weight.grad.norm() == 0
+        assert m.flow.blocks[0].mod[-1].weight.grad.norm() > 0
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        inputs.clear()
     handle = m.flow.velocity.register_forward_hook(capture)
     err, ids, pred = m(z, keep, None, noise, seg, endpoint=True, rollout_two=True)
     handle.remove()
@@ -319,7 +348,95 @@ def test_two_step_endpoint():
     err.mean().backward()
     assert len(outputs) == 2 and all(x.grad.norm() > 0 for x in outputs)
     assert all(p.grad is None for p in m.parameters() if not p.requires_grad)
+    assert m.base_condition.weight.grad.norm() > 0
+    with torch.no_grad():
+        # The same two velocities must be integrated in both modes.
+        integrated = noise + 0.5 * outputs[0].reshape_as(noise) + 0.5 * outputs[1].reshape_as(noise)
+        if not full_latent:
+            q = m.encoder.fsq.unpack(ids)
+            integrated += m.sample_latent(noise, q, keep, m.memory(z, q, keep), seg, ids, 0)
+        torch.testing.assert_close(pred, integrated)
+    if direct_tokens:
+        assert len(inputs) == 2
+        first, second = [h - time[:, None] for h, time in inputs]
+        assert first.shape == second.shape == (3, 64, 128)
+        torch.testing.assert_close(first[:, :32], second[:, :32])
+        assert not torch.allclose(first[:, 32:], second[:, 32:])
+        assert m.flow.token_type.grad.norm() > 0
+        assert m.dec_read.kv.weight.grad.norm() > 0
     # First blocks after resets have identical history in training and streaming.
     with torch.no_grad():
         stream = m.decode(ids[..., :32], 2, noise, seg)
         torch.testing.assert_close(pred[:, ::2], stream[:, ::2], atol=1e-5, rtol=1e-4)
+
+
+@torch.no_grad()
+def test_f2_past_only():
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=128, residual=True,
+                             isolate_flow=True, flow_shape=(128, 3), history_blocks=16,
+                             flow_qk_norm=True, flow_adaln=True, full_latent_flow=True,
+                             direct_tokens=True)
+    seg = torch.zeros(1, 18, dtype=torch.long)
+    x = torch.randn(1, 18, 32, 128)
+    d = torch.randn_like(x)
+    mem = torch.randn(1, 18, 32, m.memory_dim)
+
+    def run():
+        # No discrete tokens or keep mask required once Direct has run.
+        return m.velocity(x, seg.float(), None, None, mem, seg, base=d)
+
+    y = run()
+    mem[:, 0] += 2
+    changed = run()
+    torch.testing.assert_close(y[:, [0, 17]], changed[:, [0, 17]])
+    assert not torch.allclose(y[:, 16], changed[:, 16])
+    mem[:, -1] += 3
+    torch.testing.assert_close(run(), changed)
+    seg[:, -1] = 1
+    reset = run()
+    mem[:, :-1] += 1
+    torch.testing.assert_close(run()[:, -1], reset[:, -1])
+
+
+def test_f3_continuous_velocity():
+    torch.manual_seed(41)
+    m = CausalAudioTokenizer(128, mode_marker=True, slots=128, residual=True,
+                             isolate_flow=True, flow_shape=(128, 3), history_blocks=16,
+                             flow_qk_norm=True, flow_adaln=True, full_latent_flow=True,
+                             direct_tokens=True)
+    for module in (m.encoder, m.enc_read, m.direct, m.direct_read):
+        module.requires_grad_(False)
+    z = torch.randn(1, 3, 32, 128)
+    eps = torch.randn_like(z)
+    seg = torch.tensor([[0, 0, 1]])
+    keep = torch.tensor([[16, 32, 128]])
+    t = torch.tensor([[0., .37, .96]])
+    states, velocities = [], []
+    m.flow.noisy.register_forward_pre_hook(lambda _, args: states.append(args[0]))
+    m.flow.velocity.register_forward_hook(lambda _, args, y: velocities.append(y))
+    err, ids, pred = m(z, keep, t, eps, seg, endpoint=True)
+    assert len(states) == len(velocities) == 1
+    state = eps.lerp(z, t[..., None, None])
+    torch.testing.assert_close(states[0], state.flatten(0, 1))
+    v = velocities[0].reshape_as(z)
+    torch.testing.assert_close(err, (v - (z - eps)).square().mean((-1, -2)))
+    torch.testing.assert_close(pred, state + (1 - t[..., None, None]) * v)
+    err.mean().backward()
+    assert all((p.grad is not None) == p.requires_grad for p in m.parameters())
+    assert m.dec_read.kv.weight.grad.norm() > 0
+    with torch.no_grad():
+        # At t=0, the first block's estimate must equal a one-step decode.
+        stream = m.decode(ids[:, :1, :16], 1, eps[:, :1], seg[:, :1])
+        torch.testing.assert_close(pred[:, :1], stream, atol=1e-5, rtol=1e-4)
+
+
+def test_flow_time_samplers():
+    from train_audio_flow import sample_flow_time
+
+    for mode in ("uniform", "logit-normal"):
+        torch.manual_seed(41)
+        t = sample_flow_time((4, 128), "cpu", mode)
+        torch.manual_seed(41)
+        ref = torch.rand(4, 128) if mode == "uniform" else torch.sigmoid(torch.randn(4, 128) + .4)
+        torch.testing.assert_close(t, ref, atol=0, rtol=0)

@@ -1,5 +1,17 @@
 # Wispell Audio Tokenizer 时间因果对照
 
+## 当前音频 Flow 基线 · F4
+
+[训练与验证曲线](https://swanlab.cn/@qiaoba/shiyan-video/runs/4r1rsdw4) · [启动脚本](launch_flow_stage.sh) · [训练实现](train_audio_flow.py)
+
+F4 固定使用 Direct128 第 10 轮结束时的编码器与 Direct（105,470 步，196 个张量）。在训练根目录下，原件为 `causal20/direct128kh/Direct128-1kh-10ep-halfLR-clip3/epoch-10.pt`，启动时的 `latest.pt` 与其为同一文件。实验目录 `causal20/flow48F4` 中保留了独立父权重副本、代码快照和 `run.sh`。Flow 从第 0 步随机训练，种子 41，使用全新的 AdamW 和 EMA。
+
+- 每块 32 个 Direct 条件位置和 32 个生成位置。Flow 在第 3 层读取同段过去最多 16 个块，仅输出生成位置的全潜变量速度。
+- 每块独立采样 `t ~ Uniform(0, 1)`。输入为 `(1-t) * eps + t * z`，速度目标为 `z - eps`，在估计终点上加权 0.05 的 Mel 损失。
+- 4 个进程，每卡 512 块（4 条 128 块序列），每次前向后更新一次，合计 2,048 块。峰值学习率 5e-5，预热 3,000 步，裁剪 1.5，EMA 0.999，共 10 轮。
+- 启动开关为 `FLOW_F4=1`，设置独立的 `RUN_NAME`，按顺序传入四张卡的 UUID 列表、上述 Direct 检查点和训练数据快照。续训时使用该实验的 `latest.pt` 和原有四卡配置。
+- 对比 1、2、4、8、16 步流式推理与同一评测中的零步 Direct。F3 使用第 25,000 步的上游权重，F3 与 F4 的差异同时包含上游版本及时间分布的变化。
+
 [304M Flow 四卡训练与 Direct Mel 梯度对照](../../../docs/experiments/wispell-video/audio-encoder-mel.md) · [启动脚本](launch_audio_flow304.sh)
 
 ## 正式音频 Tokenizer 训练的 SwanLab 标准

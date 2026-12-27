@@ -19,6 +19,15 @@ from wispell_video.causal_audio import CausalAudioTokenizer, MusicMarkers
 from wispell_video.continuous_codecs import ContinuousAudioCodec
 
 
+def sample_flow_time(shape, device, distribution):
+    if distribution == "uniform":
+        return torch.rand(shape, device=device)
+    if distribution == "logit-normal":
+        # Noise -> data, reversing VoxCPM's logit mean of -0.4.
+        return torch.sigmoid(torch.randn(shape, device=device) + 0.4)
+    raise ValueError(f"unknown time distribution {distribution}")
+
+
 def residual_groups(model):
     groups = [[], [], []]
     for name, param in model.named_parameters():
@@ -176,11 +185,30 @@ def main():
     p.add_argument("--flow-adaln", action="store_true")
     p.add_argument("--flow-ema", type=float, default=0.)
     p.add_argument("--rollout-two", action="store_true")
+    p.add_argument("--continuous-flow", action="store_true",
+                   help="Full-latent velocity loss with auxiliary Mel")
+    p.add_argument("--flow-time-sampling", choices=("uniform", "logit-normal"),
+                   help="Continuous Flow time distribution (F3 logit-normal, F4 uniform)")
+    p.add_argument("--direct-tokens", action="store_true",
+                   help="F2/F3/F4: 32 Direct tokens followed by 32 full-latent states")
+    p.add_argument("--full-latent-flow", action="store_true",
+                   help="Condition on frozen Direct and integrate noise to the full latent")
     p.add_argument("--flow-grad-clip", type=float, default=1.)
     a = p.parse_args()
     if (a.flow_adaln or a.flow_ema) and (not a.fresh_flow_from or not 0 <= a.flow_ema < 1):
         p.error("AdaLN/EMA require stage two and EMA decay in [0,1)")
     stage2 = bool(a.fresh_flow_from)
+    if a.flow_time_sampling and not a.continuous_flow:
+        p.error("--flow-time-sampling requires --continuous-flow")
+    if a.continuous_flow and a.flow_time_sampling is None:
+        a.flow_time_sampling = "logit-normal"  # F3 and legacy checkpoints
+    if a.direct_tokens and not (a.full_latent_flow and a.flow_ema):
+        p.error("--direct-tokens requires --full-latent-flow and Flow EMA")
+    if a.continuous_flow and not (stage2 and a.direct_tokens and not a.rollout_two
+                                  and a.schedule == "det" and not a.decoder_only_mel):
+        p.error("--continuous-flow requires Direct tokens in stage two without --rollout-two")
+    if a.full_latent_flow and not (a.rollout_two or a.continuous_flow):
+        p.error("--full-latent-flow requires --rollout-two or --continuous-flow")
     if a.rollout_two and not (stage2 and a.schedule == "det" and not a.decoder_only_mel):
         p.error("two-step training requires stage two with the det schedule")
     if not 0 < a.flow_grad_clip < math.inf or (not stage2 and a.flow_grad_clip != 1):
@@ -276,6 +304,8 @@ def main():
     dist.init_process_group("nccl")
     world = dist.get_world_size()
     assert world == int(os.environ["LOCAL_WORLD_SIZE"])
+    if stage2:
+        a.flow_world_size = world
     root = Path(a.out)
     # Only continue inside an existing run at its latest complete epoch.
     if not rank and a.resume_epoch and root.exists():
@@ -314,8 +344,8 @@ def main():
             span = 32 * max(1, 1040 // a.span)
             clips.items = [item for start in range(0,len(clips.items),span)
                            for parity in (0,1) for item in clips.items[start+parity:start+span:2]]
-        stream_resume = (wide and a.resume_epoch and not fixed and set(clips.counts) == {"audio"})
-        if not stream_resume:
+        stream_latents = (wide and (a.resume_epoch or a.direct_tokens) and not fixed and set(clips.counts) == {"audio"})
+        if not stream_latents:
             clips.items = clips.items[rank::world]
             loader = DataLoader(
                 clips,
@@ -337,7 +367,8 @@ def main():
          CausalAudioTokenizer(length, a.id_embedding, a.schedule == "det", slots=slots, residual=a.residual64, residual_scale=a.residual_scale,
                               large120=a.large120, isolate_flow=a.isolate_flow,
                               direct_same_layer=a.direct_same_layer, flow_shape=a.flow_shape, history_blocks=a.history_blocks,
-                              flow_qk_norm=a.flow_qk_norm, flow_adaln=a.flow_adaln)
+                              flow_qk_norm=a.flow_qk_norm, flow_adaln=a.flow_adaln,
+                              full_latent_flow=a.full_latent_flow, direct_tokens=a.direct_tokens)
          if causal else AudioFlowTokenizer(a.id_embedding)).cuda()
     if causal:
         a.history_blocks = m.history_blocks
@@ -350,7 +381,16 @@ def main():
                 h.update(param.detach().cpu().numpy().tobytes())
         print("shared init", h.hexdigest())
     if stage2:
+        if a.direct_tokens and not a.resume_epoch:
+            # The parent must contain only the frozen encoder and Direct tensors.
+            variant = {"uniform": "F4", "logit-normal": "F3", None: "F2"}[a.flow_time_sampling]
+            print(variant, "random initialization, step 0, fresh optimizer and EMA")
         init_flow_stage(m, a)
+        if not rank:
+            print("Flow target", "full latent" if a.full_latent_flow else "residual")
+            if a.direct_tokens:
+                print("32 Direct + 32 state tokens, causal history blocks", m.history_blocks)
+                print("objective", "velocity MSE, " + a.flow_time_sampling if a.continuous_flow else "two-step endpoint")
         m.flow_checkpoint_layers = 0 if a.flow_adaln else 6
     if a.flow_only_from:
         for name, param in m.named_parameters():
@@ -390,7 +430,13 @@ def main():
         cache = torch.cat([warm, starts, demo_x.reshape(count,4000), cold], dim=1).half()
         assert torch.isfinite(cache).all()
     elif stage2:
-        cache = shared_cache(count)
+        bounded = os.environ.get("WISPELL_BOUNDED_CACHE") == "1"
+        if bounded and not (stream_latents and a.span <= 65 and length == 128
+                            and a.batch * world * a.accum == 2048):
+            raise ValueError("bounded cache requires streaming 128-block sequences and 2048 blocks/update")
+        cache = shared_cache(count, bounded=bounded)
+        if bounded and not rank:
+            print("Bounded streaming cache: release pages every 256 updates")
         if not rank:
             print("cache", count, "blocks", clips.counts, "stage2", vars(a))
     else:
@@ -438,13 +484,23 @@ def main():
                 raise ValueError("fixed ID fork expects two ranks and a cached Direct checkpoint")
         elif wide:
             resume_fraction = ck["epoch"] - start_epoch
-            if not 0 < ck["epoch"] < a.epochs or world != (2 if stage2 else 4):
-                raise ValueError("expected a four-rank Direct128 checkpoint")
+            expected_world = ck["config"].get("flow_world_size", 2) if stage2 else 4
+            if not 0 < ck["epoch"] < a.epochs or world != expected_world:
+                raise ValueError(f"expected an unfinished checkpoint for {expected_world} ranks")
         elif not 0 < start_epoch == ck["epoch"] < a.epochs:
             raise ValueError("resume requires a completed epoch")
         step = ck["step"]
         if stage2:
             old = ck["config"]
+            if old.get("continuous_flow", False) != a.continuous_flow:
+                raise ValueError("cannot switch Flow objectives on resume")
+            if a.continuous_flow and old.get("flow_time_sampling", "logit-normal") != a.flow_time_sampling:
+                raise ValueError("cannot switch time distribution on resume")
+            if old.get("direct_tokens", False) != a.direct_tokens:
+                raise ValueError("incompatible Direct-token layout on resume")
+            # A velocity checkpoint can seed a two-step experiment.
+            if old.get("rollout_two") and old.get("full_latent_flow", False) != a.full_latent_flow:
+                raise ValueError("Cannot resume a two-step run with a different Flow target")
             for key in ("batch", "accum", "sequence", "span", "seed", "reset_prob",
                         "codec", "manifests", "audio_set", "history_blocks", "mel_weight",
                         "epochs", "warmup", "direct_slots", "flow_shape", "parent_step"):
@@ -699,7 +755,7 @@ def main():
     if a.overfit_ref_clock:
         n = a.overfit_ref_clock
         cache_complete = True
-    elif stream_resume:
+    elif stream_latents:
         from audio_flow_stage import StreamingLatents
         n = count
         stream_cache = StreamingLatents(clips, cache, world, rank, max(1, 1040 // a.span))
@@ -727,7 +783,7 @@ def main():
                 torch.randint(1, slots+1, shape, device="cuda")
                 if stage2:
                     # Replay time, noise and branch draws for the skipped batches.
-                    torch.rand(shape, device="cuda")
+                    sample_flow_time(shape, "cuda", a.flow_time_sampling or "uniform")
                     torch.randn((*shape, 32, 128), device="cuda")
                     torch.rand(shape, device="cuda")
         print("Direct128 resume",step,"skip",skip,"lr scale",a.direct_lr_scale)
@@ -834,7 +890,7 @@ def main():
             if direct_stage:
                 deterministic = torch.ones_like(keep,dtype=torch.bool)
             else:
-                t = torch.rand(z.shape[:-2], device="cuda")
+                t = sample_flow_time(z.shape[:-2], z.device, a.flow_time_sampling or "uniform")
                 eps = torch.randn_like(z)
                 deterministic = None
                 if causal:
@@ -1075,12 +1131,13 @@ def main():
                     metrics["flow_only"] = True
                     if a.rollout_two:
                         metrics["train/endpoint_mse"] = metrics.pop("train/flow_mse")
+                    if a.rollout_two or a.continuous_flow:
                         metrics["train/grad_scale"] = min(1., a.flow_grad_clip / max(metrics["grad/flow"], 1e-9))
                     for key in ("train/det_mse", "train/det_weight", "train/det_fraction"):
                         metrics.pop(key, None)
                     if step in (10,100,a.max_steps) or step % 1000 == 0:
                         if not rank:
-                            steps = (0, 1, 2, 4, 8, 16) if a.rollout_two else (0, 1, 4, 8)
+                            steps = (0, 1, 2, 4, 8, 16) if a.rollout_two or a.continuous_flow else (0, 1, 4, 8)
                             panel = assess(m, codec, mel, samples, a.rates, steps)
                             if shadow is not None:
                                 backup = {k:v.clone() for k,v in live.items()}
