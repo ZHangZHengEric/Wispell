@@ -1,5 +1,7 @@
 # Wispell Video 实验记录
 
+**[G1 无时间编码实验 · 30 分钟 / 50,000 步，源码与续训说明](../../../experiments/wispell-audio-g1/README.md)**
+
 **[当前音频 Flow 基线 · F4，Direct128 第 10 轮与均匀时间采样](../../../model/wispell-video/experiments/audio_flow_causal.md)**
 
 **[音频 Tokenizer · Direct Mel 梯度与码本坍塌](audio-encoder-mel.md)** · [三组前 500 步指标](audio-encoder-mel.tsv) · [因果训练、残差 Flow 与诊断](../../../model/wispell-video/experiments/audio_flow_causal.md)
